@@ -9,8 +9,8 @@ env:
   INPUT_APK: "input/game.apk"                # итоговый универсальный APK
   OUTPUT_APK: "noomiclone_modded.apk"        # имя готового файла
 
-  EXT: ""                                    # расширение скачанного файла (apk/xapk/...)
-  INPUT_FILE: ""                             # путь к исходному файлу (для XAPK)
+  EXT: ""
+  INPUT_FILE: ""
 
   # ===== ПОДПИСЬ =====
   KEYSTORE_FILE: "debug.keystore"
@@ -56,7 +56,8 @@ jobs:
           chmod +x apkeep
           ./apkeep --version
 
-          ./apkeep -a "$PACKAGE_NAME" -d apk-pure .
+          # Явно подтверждаем риски использования APKPure
+          ./apkeep -a "$PACKAGE_NAME" -d apk-pure -o 'acknowledge_dangers=true' .
 
           DOWNLOADED=$(find . -maxdepth 1 \( -name "*.apk" -o -name "*.xapk" -o -name "*.apks" -o -name "*.apkm" \) | head -n1)
           if [ -z "$DOWNLOADED" ]; then
@@ -71,11 +72,9 @@ jobs:
           echo "Detected extension: $EXT"
 
           if [ "$EXT" = "apk" ]; then
-            # Если это обычный APK — сразу переименовываем
             mv "$DOWNLOADED" "$INPUT_APK"
             echo "INPUT_FILE=$INPUT_APK" >> $GITHUB_ENV
           else
-            # XAPK/APKS/APKM — сохраняем как есть для последующей конвертации
             mv "$DOWNLOADED" "input/game.$EXT"
             echo "INPUT_FILE=input/game.$EXT" >> $GITHUB_ENV
           fi
