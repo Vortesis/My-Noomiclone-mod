@@ -1,22 +1,20 @@
-name: Bypass PairIP and Build APK
+name: Bypass PairIP and Build APK (NoomiClone)
 
 on:
   workflow_dispatch:
-  push:
-    branches: [ main ]
 
 env:
-  # ===== НАСТРОЙКИ =====
-  INPUT_APK: "input/game.apk"          # путь к APK в репозитории (если не скачиваем по URL)
-  APK_URL: ""                          # если задан — скачает APK по ссылке
-  OUTPUT_APK: "noomiclone_modded.apk"  # имя выходного файла
+  # ===== ОСНОВНЫЕ НАСТРОЙКИ =====
+  PACKAGE_NAME: "com.JamesWest.NoomiClone"   # пакет NoomiClone
+  INPUT_APK: "input/game.apk"                # локальное имя скачанного APK
+  OUTPUT_APK: "noomiclone_modded.apk"        # имя готового файла
 
-  OLD_PACKAGE: "com.example.noomiclone" # текущий package (узнать через aapt dump badging)
-  NEW_PACKAGE: ""                       # новое имя пакета; пусто = не менять
+  NEW_PACKAGE: ""                            # пусто = не менять пакет
 
   PAIRIP_CLASS: "com.pairip.application.Application"
-  CRC_PATCHER_URL: "https://raw.githubusercontent.com/NewMaa/Bypass_libpairipcore/main/crc32_patcher.py"
+  CRC_PATCHER_URL: "https://raw.githubusercontent.com/SafaSafari/bypass_libpairipcore/main/crc32_patcher.py"
 
+  # ===== ПОДПИСЬ =====
   KEYSTORE_FILE: "debug.keystore"
   KEYSTORE_PASS: "android"
   KEY_ALIAS: "androiddebugkey"
@@ -40,54 +38,40 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y apktool zipalign unzip
-          # apksigner берём из Android SDK, предустановленного на runner
-          echo "ANDROID_HOME=$ANDROID_HOME"
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
           echo "APKSIGNER=$APKSIGNER" >> $GITHUB_ENV
+          echo "APKSIGNER=$APKSIGNER"
 
-      - name: 4. Prepare APK
+      - name: 4. Cache APK
+        uses: actions/cache@v4
+        id: apk-cache
+        with:
+          path: input/game.apk
+          key: apk-${{ env.PACKAGE_NAME }}
+
+      - name: 5. Download APK via apkeep
+        if: steps.apk-cache.outputs.cache-hit != 'true'
         run: |
-          if [ -n "$APK_URL" ]; then
-            wget -O "$INPUT_APK" "$APK_URL"
-          else
-            test -f "$INPUT_APK" || { echo "APK not found: $INPUT_APK"; exit 1; }
-          fi
+          mkdir -p "$(dirname "$INPUT_APK")"
+          curl -L -o apkeep \
+            https://github.com/EFForg/apkeep/releases/latest/download/apkeep-x86_64-unknown-linux-musl
+          chmod +x apkeep
+          ./apkeep -a "$PACKAGE_NAME" -d apkpure .
+          # apkeep сохраняет файл как <package>.apk — переименовываем
+          mv "${PACKAGE_NAME}.apk" "$INPUT_APK" 2>/dev/null || \
+            mv *.apk "$INPUT_APK"
           ls -lh "$INPUT_APK"
 
-      - name: 5. Decompile
+      - name: 6. Decompile
         run: |
           rm -rf decoded
           apktool d "$INPUT_APK" -o decoded
 
-      - name: 6. Change package name (optional)
-        if: env.NEW_PACKAGE != '' && env.NEW_PACKAGE != env.OLD_PACKAGE
-        run: |
-          echo "Changing package: $OLD_PACKAGE -> $NEW_PACKAGE"
-
-          # 1) package в манифесте
-          sed -i "s/package=\"$OLD_PACKAGE\"/package=\"$NEW_PACKAGE\"/g" decoded/AndroidManifest.xml
-
-          # 2) переименовать директории smali
-          OLD_PATH="${OLD_PACKAGE//./\/}"
-          NEW_PATH="${NEW_PACKAGE//./\/}"
-          find decoded -type d -path "*/smali*/$OLD_PATH" | while read -r dir; do
-            newdir="${dir/$OLD_PATH/$NEW_PATH}"
-            mkdir -p "$(dirname "$newdir")"
-            mv "$dir" "$newdir"
-          done
-
-          # 3) заменить текстовые ссылки в smali/res/manifest
-          grep -rl "$OLD_PACKAGE" decoded/smali* decoded/res decoded/AndroidManifest.xml 2>/dev/null \
-            | xargs -r sed -i "s/$OLD_PACKAGE/$NEW_PACKAGE/g"
-
-          # 4) заменить smali-типы Lold/path -> Lnew/path
-          grep -rl "L$OLD_PATH" decoded/smali* 2>/dev/null \
-            | xargs -r sed -i "s|L$OLD_PATH|L$NEW_PATH|g"
-
-      - name: 7. Bypass PairIP
+      - name: 7. Bypass PairIP (manifest + smali)
         run: |
           if grep -q "$PAIRIP_CLASS" decoded/AndroidManifest.xml; then
             echo "PairIP class found in manifest"
+
             PAIRIP_SMALI=$(grep -rl "com/pairip/application/Application" decoded/smali* | head -n1 || true)
             if [ -z "$PAIRIP_SMALI" ]; then
               echo "::error::PairIP smali reference not found"
@@ -95,25 +79,56 @@ jobs:
             fi
             echo "PairIP smali: $PAIRIP_SMALI"
 
+            # Извлекаем реальный класс приложения: L...;
             REAL_CLASS_PATH=$(grep -o 'L[^;]*;' "$PAIRIP_SMALI" | head -n1)
             REAL_CLASS_NAME=$(echo "$REAL_CLASS_PATH" | sed 's/^L//; s/;$//; s/\//./g')
             echo "Real application class: $REAL_CLASS_NAME"
 
+            # Замена в манифесте
             sed -i "s/$PAIRIP_CLASS/$REAL_CLASS_NAME/g" decoded/AndroidManifest.xml
           else
             echo "PairIP class not found in manifest — skipping"
           fi
 
-      - name: 8. Build APK
+      - name: 8. Change package name (optional)
+        if: env.NEW_PACKAGE != ''
+        run: |
+          OLD_PACKAGE=$(grep -oP 'package="\K[^"]+' decoded/AndroidManifest.xml | head -n1)
+          echo "Detected old package: $OLD_PACKAGE"
+          echo "New package: $NEW_PACKAGE"
+
+          if [ "$OLD_PACKAGE" = "$NEW_PACKAGE" ]; then
+            echo "Package already equals NEW_PACKAGE, skipping."
+            exit 0
+          fi
+
+          OLD_PATH="${OLD_PACKAGE//./\/}"
+          NEW_PATH="${NEW_PACKAGE//./\/}"
+
+          sed -i "s/package=\"$OLD_PACKAGE\"/package=\"$NEW_PACKAGE\"/g" decoded/AndroidManifest.xml
+
+          find decoded -type d -path "*/smali*/$OLD_PATH" | while read -r dir; do
+            newdir="${dir/$OLD_PATH/$NEW_PATH}"
+            mkdir -p "$(dirname "$newdir")"
+            mv "$dir" "$newdir"
+          done
+
+          grep -rl "$OLD_PACKAGE" decoded/smali* decoded/res decoded/AndroidManifest.xml 2>/dev/null \
+            | xargs -r sed -i "s/$OLD_PACKAGE/$NEW_PACKAGE/g"
+
+          grep -rl "L$OLD_PATH" decoded/smali* 2>/dev/null \
+            | xargs -r sed -i "s|L$OLD_PATH|L$NEW_PATH|g"
+
+      - name: 9. Build APK
         run: |
           apktool b decoded -o patched.apk
 
-      - name: 9. Patch CRC32
+      - name: 10. Patch CRC32
         run: |
           wget -O crc32_patcher.py "$CRC_PATCHER_URL"
           python3 crc32_patcher.py patched.apk "$INPUT_APK"
 
-      - name: 10. Align and sign
+      - name: 11. Align and sign
         run: |
           zipalign -v 4 patched.apk aligned.apk
 
@@ -135,8 +150,8 @@ jobs:
             --out "$OUTPUT_APK" \
             aligned.apk
 
-      - name: 11. Upload artifact
+      - name: 12. Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: modded-apk
+          name: noomiclone-modded-apk
           path: ${{ env.OUTPUT_APK }}
