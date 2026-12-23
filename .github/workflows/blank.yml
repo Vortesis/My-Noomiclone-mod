@@ -9,10 +9,10 @@ env:
   INPUT_APK: "input/game.apk"                # локальное имя скачанного APK
   OUTPUT_APK: "noomiclone_modded.apk"        # имя готового файла
 
-  NEW_PACKAGE: ""                            # пусто = не менять пакет
+  NEW_PACKAGE: ""                            # пусто = не менять пакет; иначе, например "com.mymod.noomiclone"
 
   PAIRIP_CLASS: "com.pairip.application.Application"
-  CRC_PATCHER_URL: "https://raw.githubusercontent.com/SafaSafari/bypass_libpairipcore/main/crc32_patcher.py"
+  CRC_PATCHER_URL: "https://raw.githubusercontent.com/NewMaa/Bypass_libpairipcore/main/crc32_patcher.py"
 
   # ===== ПОДПИСЬ =====
   KEYSTORE_FILE: "debug.keystore"
@@ -37,7 +37,7 @@ jobs:
       - name: 3. Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y apktool zipalign unzip
+          sudo apt-get install -y apktool zipalign unzip curl
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
           echo "APKSIGNER=$APKSIGNER" >> $GITHUB_ENV
           echo "APKSIGNER=$APKSIGNER"
@@ -53,11 +53,11 @@ jobs:
         if: steps.apk-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$(dirname "$INPUT_APK")"
-          curl -L -o apkeep \
-            https://github.com/EFForg/apkeep/releases/latest/download/apkeep-x86_64-unknown-linux-musl
+          curl -fL -o apkeep \
+            https://github.com/EFForg/apkeep/releases/latest/download/apkeep-x86_64-unknown-linux-gnu
           chmod +x apkeep
+          ./apkeep --version
           ./apkeep -a "$PACKAGE_NAME" -d apkpure .
-          # apkeep сохраняет файл как <package>.apk — переименовываем
           mv "${PACKAGE_NAME}.apk" "$INPUT_APK" 2>/dev/null || \
             mv *.apk "$INPUT_APK"
           ls -lh "$INPUT_APK"
@@ -79,8 +79,14 @@ jobs:
             fi
             echo "PairIP smali: $PAIRIP_SMALI"
 
-            # Извлекаем реальный класс приложения: L...;
-            REAL_CLASS_PATH=$(grep -o 'L[^;]*;' "$PAIRIP_SMALI" | head -n1)
+            # Ищем родительский класс (.super L...;) — это и есть настоящий Application игры
+            REAL_CLASS_PATH=$(grep -m1 '^\.super ' "$PAIRIP_SMALI" | sed 's/^\.super //; s/[[:space:]]*$//')
+            if [ -z "$REAL_CLASS_PATH" ]; then
+              echo "::error::Could not determine real Application class from .super"
+              cat "$PAIRIP_SMALI" | head -n 30
+              exit 1
+            fi
+
             REAL_CLASS_NAME=$(echo "$REAL_CLASS_PATH" | sed 's/^L//; s/;$//; s/\//./g')
             echo "Real application class: $REAL_CLASS_NAME"
 
@@ -125,7 +131,7 @@ jobs:
 
       - name: 10. Patch CRC32
         run: |
-          wget -O crc32_patcher.py "$CRC_PATCHER_URL"
+          curl -fL -o crc32_patcher.py "$CRC_PATCHER_URL"
           python3 crc32_patcher.py patched.apk "$INPUT_APK"
 
       - name: 11. Align and sign
