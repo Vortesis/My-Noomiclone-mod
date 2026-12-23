@@ -1,81 +1,142 @@
 name: Bypass PairIP and Build APK
 
 on:
-  workflow_dispatch: # Позволяет запускать workflow вручную
+  workflow_dispatch:
   push:
     branches: [ main ]
+
+env:
+  # ===== НАСТРОЙКИ =====
+  INPUT_APK: "input/game.apk"          # путь к APK в репозитории (если не скачиваем по URL)
+  APK_URL: ""                          # если задан — скачает APK по ссылке
+  OUTPUT_APK: "noomiclone_modded.apk"  # имя выходного файла
+
+  OLD_PACKAGE: "com.example.noomiclone" # текущий package (узнать через aapt dump badging)
+  NEW_PACKAGE: ""                       # новое имя пакета; пусто = не менять
+
+  PAIRIP_CLASS: "com.pairip.application.Application"
+  CRC_PATCHER_URL: "https://raw.githubusercontent.com/NewMaa/Bypass_libpairipcore/main/crc32_patcher.py"
+
+  KEYSTORE_FILE: "debug.keystore"
+  KEYSTORE_PASS: "android"
+  KEY_ALIAS: "androiddebugkey"
+  KEY_PASS: "android"
 
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
-      - name: 1. Checkout repository
+      - name: 1. Checkout
         uses: actions/checkout@v4
 
-      - name: 2. Setup Java JDK 17
+      - name: 2. Setup Java 17
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
-          java-version: '17'
+          distribution: temurin
+          java-version: 17
 
-      - name: 3. Install apktool and zipalign
+      - name: 3. Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y apktool zipalign
+          sudo apt-get install -y apktool zipalign unzip
+          # apksigner берём из Android SDK, предустановленного на runner
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
+          echo "APKSIGNER=$APKSIGNER" >> $GITHUB_ENV
 
-      - name: 4. Download target APK
-        # Замените URL на актуальный APK из Google Play или ваш оригинальный файл
+      - name: 4. Prepare APK
         run: |
-          wget -O original.apk "https://example.com/path/to/your/game.apk"
+          if [ -n "$APK_URL" ]; then
+            wget -O "$INPUT_APK" "$APK_URL"
+          else
+            test -f "$INPUT_APK" || { echo "APK not found: $INPUT_APK"; exit 1; }
+          fi
+          ls -lh "$INPUT_APK"
 
-      - name: 5. Decompile APK
+      - name: 5. Decompile
         run: |
-          apktool d original.apk -o decoded_apk
+          rm -rf decoded
+          apktool d "$INPUT_APK" -o decoded
 
-      - name: 6. Find and replace PairIP Application class
-        id: find_replace
+      - name: 6. Change package name (optional)
+        if: env.NEW_PACKAGE != '' && env.NEW_PACKAGE != env.OLD_PACKAGE
         run: |
-          # Ищем класс PairIP в манифесте
-          if grep -q "com.pairip.application.Application" decoded_apk/AndroidManifest.xml; then
-            echo "PairIP class found. Searching for real application class..."
-            # Ищем smali-файл, содержащий ссылку на класс PairIP
-            PAIRIP_SMALI=$(grep -rl "com/pairip/application/Application" decoded_apk/smali* | head -n 1)
-            if [ -n "$PAIRIP_SMALI" ]; then
-              # Извлекаем путь к реальному классу приложения (между 'L' и ';')
-              REAL_CLASS_PATH=$(grep -o 'L[^;]*;' "$PAIRIP_SMALI" | head -n 1)
-              # Преобразуем формат: Lpath/to/Class; -> path.to.Class
-              REAL_CLASS_NAME=$(echo "$REAL_CLASS_PATH" | sed 's/^L//; s/;$//; s/\//./g')
-              echo "Real application class: $REAL_CLASS_NAME"
-              # Заменяем в манифесте
-              sed -i "s/com.pairip.application.Application/$REAL_CLASS_NAME/g" decoded_apk/AndroidManifest.xml
-              echo "Manifest updated."
-            else
-              echo "::error::Could not find the smali file referencing PairIP."
+          echo "Changing package: $OLD_PACKAGE -> $NEW_PACKAGE"
+
+          # 1) package в манифесте
+          sed -i "s/package=\"$OLD_PACKAGE\"/package=\"$NEW_PACKAGE\"/g" decoded/AndroidManifest.xml
+
+          # 2) переименовать директории smali
+          OLD_PATH="${OLD_PACKAGE//./\/}"
+          NEW_PATH="${NEW_PACKAGE//./\/}"
+          find decoded -type d -path "*/smali*/$OLD_PATH" | while read -r dir; do
+            newdir="${dir/$OLD_PATH/$NEW_PATH}"
+            mkdir -p "$(dirname "$newdir")"
+            mv "$dir" "$newdir"
+          done
+
+          # 3) заменить текстовые ссылки в smali/res/manifest
+          grep -rl "$OLD_PACKAGE" decoded/smali* decoded/res decoded/AndroidManifest.xml 2>/dev/null \
+            | xargs -r sed -i "s/$OLD_PACKAGE/$NEW_PACKAGE/g"
+
+          # 4) заменить smali-типы Lold/path -> Lnew/path
+          grep -rl "L$OLD_PATH" decoded/smali* 2>/dev/null \
+            | xargs -r sed -i "s|L$OLD_PATH|L$NEW_PATH|g"
+
+      - name: 7. Bypass PairIP
+        run: |
+          if grep -q "$PAIRIP_CLASS" decoded/AndroidManifest.xml; then
+            echo "PairIP class found in manifest"
+            PAIRIP_SMALI=$(grep -rl "com/pairip/application/Application" decoded/smali* | head -n1 || true)
+            if [ -z "$PAIRIP_SMALI" ]; then
+              echo "::error::PairIP smali reference not found"
               exit 1
             fi
+            echo "PairIP smali: $PAIRIP_SMALI"
+
+            REAL_CLASS_PATH=$(grep -o 'L[^;]*;' "$PAIRIP_SMALI" | head -n1)
+            REAL_CLASS_NAME=$(echo "$REAL_CLASS_PATH" | sed 's/^L//; s/;$//; s/\//./g')
+            echo "Real application class: $REAL_CLASS_NAME"
+
+            sed -i "s/$PAIRIP_CLASS/$REAL_CLASS_NAME/g" decoded/AndroidManifest.xml
           else
-            echo "PairIP class not found in manifest. Skipping replacement."
+            echo "PairIP class not found in manifest — skipping"
           fi
 
-      - name: 7. Build modified APK
+      - name: 8. Build APK
         run: |
-          apktool b decoded_apk -o patched.apk
+          apktool b decoded -o patched.apk
 
-      - name: 8. Run CRC32 patcher
+      - name: 9. Patch CRC32
         run: |
-          # Скачиваем скрипт патчера (или добавьте его в репозиторий)
-          wget -O crc32_patcher.py "https://raw.githubusercontent.com/NewMaa/Bypass_libpairipcore/main/crc32_patcher.py"
-          python3 crc32_patcher.py patched.apk original.apk
+          wget -O crc32_patcher.py "$CRC_PATCHER_URL"
+          python3 crc32_patcher.py patched.apk "$INPUT_APK"
 
-      - name: 9. Align and Sign APK
+      - name: 10. Align and sign
         run: |
           zipalign -v 4 patched.apk aligned.apk
-          # Подписываем отладочным ключом (для тестов)
-          keytool -genkey -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
-          apksigner sign --ks debug.keystore --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android --out final.apk aligned.apk
 
-      - name: 10. Upload final APK
+          if [ ! -f "$KEYSTORE_FILE" ]; then
+            keytool -genkey -v \
+              -keystore "$KEYSTORE_FILE" \
+              -storepass "$KEYSTORE_PASS" \
+              -alias "$KEY_ALIAS" \
+              -keypass "$KEY_PASS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE_FILE" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$KEYSTORE_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --out "$OUTPUT_APK" \
+            aligned.apk
+
+      - name: 11. Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: bypassed-apk
-          path: final.apk
+          name: modded-apk
+          path: ${{ env.OUTPUT_APK }}
