@@ -103,12 +103,10 @@ jobs:
 
       - name: 8.5. Create fake pkg + link aapt2 for RKPairip
         run: |
-          # Симлинк на настоящий aapt2 из Android SDK
           AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -n1)
           sudo ln -sf "$AAPT2" /usr/local/bin/aapt2
           echo "Linked aapt2 from: $AAPT2"
 
-          # Заглушка pkg для Termux-проверок RKPairip
           sudo tee /usr/local/bin/pkg > /dev/null <<'EOF'
           #!/bin/bash
           if [ "$1" = "list-installed" ]; then
@@ -125,16 +123,26 @@ jobs:
           pkg list-installed
           aapt2 version || true
 
-      - name: 9. Bypass PairIP via RKPairip
+      - name: 9. Bypass PairIP via RKPairip (New Method -n)
         env:
           TERM: xterm
         run: |
-          RKPairip -i "$INPUT_APK" -x -a
+          # Используем -n (Pairip New Method By NullRE), который не задействует CoreX
+          RKPairip -i "$INPUT_APK" -n
+
+      - name: 9.5. Fallback: Rename to .apks and retry with CoreX
+        if: failure()
+        env:
+          TERM: xterm
+        run: |
+          echo "::warning::RKPairip with -n failed, trying CoreX fallback..."
+          cp "$INPUT_APK" "input/game.apks"
+          RKPairip -i "input/game.apks" -x
 
       - name: 10. Locate patched APK
         id: locate
         run: |
-          PATCHED=$(find . -maxdepth 2 \( -name "*_patched.apk" -o -name "*_merged.apk" -o -name "*_signed.apk" \) | head -n1 || true)
+          PATCHED=$(find . -maxdepth 2 \( -name "*_patched.apk" -o -name "*_merged.apk" -o -name "*_signed.apk" -o -name "*_pairip.apk" \) | head -n1 || true)
           if [ -z "$PATCHED" ]; then
             echo "::error::Patched APK not found"
             ls -la
