@@ -4,15 +4,13 @@ on:
   workflow_dispatch:
 
 env:
-  # ===== ОСНОВНЫЕ НАСТРОЙКИ =====
-  PACKAGE_NAME: "com.JamesWest.NoomiClone"   # пакет NoomiClone
-  INPUT_APK: "input/game.apk"                # итоговый универсальный APK
-  OUTPUT_APK: "noomiclone_modded.apk"        # имя готового файла
+  PACKAGE_NAME: "com.JamesWest.NoomiClone"
+  INPUT_APK: "input/game.apk"
+  OUTPUT_APK: "noomiclone_modded.apk"
 
   EXT: ""
   INPUT_FILE: ""
 
-  # ===== ПОДПИСЬ =====
   KEYSTORE_FILE: "debug.keystore"
   KEYSTORE_PASS: "android"
   KEY_ALIAS: "androiddebugkey"
@@ -35,7 +33,7 @@ jobs:
       - name: 3. Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y apktool zipalign unzip curl python3 python3-pip
+          sudo apt-get install -y apktool zipalign unzip curl python3 python3-pip aapt
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
           echo "APKSIGNER=$APKSIGNER" >> $GITHUB_ENV
           echo "APKSIGNER=$APKSIGNER"
@@ -56,7 +54,6 @@ jobs:
           chmod +x apkeep
           ./apkeep --version
 
-          # Явно подтверждаем риски использования APKPure
           ./apkeep -a "$PACKAGE_NAME" -d apk-pure -o 'acknowledge_dangers=true' .
 
           DOWNLOADED=$(find . -maxdepth 1 \( -name "*.apk" -o -name "*.xapk" -o -name "*.apks" -o -name "*.apkm" \) | head -n1)
@@ -103,6 +100,23 @@ jobs:
           pip install --force-reinstall \
             https://github.com/TechnoIndian/RKPairip/archive/refs/heads/main.zip
           RKPairip -C || true
+
+      - name: 8.5. Create fake pkg for RKPairip (Termux workaround)
+        run: |
+          sudo tee /usr/local/bin/pkg > /dev/null <<'EOF'
+          #!/bin/bash
+          if [ "$1" = "list-installed" ]; then
+            echo "aapt2"
+            exit 0
+          elif [ "$1" = "install" ]; then
+            exit 0
+          else
+            exit 0
+          fi
+          EOF
+          sudo chmod +x /usr/local/bin/pkg
+          echo "Fake pkg created:"
+          pkg list-installed
 
       - name: 9. Bypass PairIP via RKPairip
         run: |
