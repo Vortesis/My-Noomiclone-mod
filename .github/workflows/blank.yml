@@ -82,42 +82,51 @@ jobs:
           pip install --force-reinstall https://github.com/TechnoIndian/RKPairip/archive/refs/heads/main.zip
           RKPairip -C || true
 
-      - name: 8.5. Create fake pkg and link aapt2
+      - name: 8.5. Create Termux stubs (pkg, aapt2, termux-wake-lock)
         run: |
+          # Симлинк на настоящий aapt2 из Android SDK
           AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -n1)
           sudo ln -sf "$AAPT2" /usr/local/bin/aapt2
+
+          # Заглушка pkg
           printf '#!/bin/sh\nif [ "$1" = "list-installed" ]; then echo aapt2; fi\nexit 0\n' | sudo tee /usr/local/bin/pkg > /dev/null
           sudo chmod +x /usr/local/bin/pkg
 
-      - name: 8.6. Create termux-wake-lock stub
-        run: |
+          # Заглушка termux-wake-lock
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/termux-wake-lock > /dev/null
           sudo chmod +x /usr/local/bin/termux-wake-lock
+
+          echo "Stubs created:"
+          pkg list-installed
           termux-wake-lock && echo "termux-wake-lock stub works"
+          aapt2 version || true
 
       - name: 8.7. Download APKEditor.jar for Anti-Split
         run: |
           curl -fL -o APKEditor.jar https://github.com/REAndroid/APKEditor/releases/download/V1.4.9/APKEditor-1.4.9.jar
           ls -lh APKEditor.jar
 
-      - name: 9. Bypass PairIP via RKPairip (-n)
+      - name: 9. Bypass PairIP via RKPairip (APKTool mode)
         env:
           TERM: xterm
         run: |
-          RKPairip -i "$INPUT_APK" -n
+          # Для обычного .apk используем -a (APKTool), т.к. -n/-x рассчитаны на контейнеры .apks/.xapk
+          RKPairip -i "$INPUT_APK" -a
 
       - name: 9.5. Fallback CoreX with .apks
         if: failure()
         env:
           TERM: xterm
         run: |
+          echo "::warning::APKTool mode failed, trying CoreX with .apks..."
           cp "$INPUT_APK" "input/game.apks"
           RKPairip -i "input/game.apks" -x
 
       - name: 10. Locate patched APK
         id: locate
         run: |
-          PATCHED=$(find . -maxdepth 3 \( -name "*_patched.apk" -o -name "*_merged.apk" -o -name "*_signed.apk" -o -name "*_pairip.apk" \) ! -path "./input/game.apk" | head -n1 || true)
+          # RKPairip обычно сохраняет результат с суффиксом _pairip.apk
+          PATCHED=$(find . -maxdepth 3 \( -name "*_pairip.apk" -o -name "*_patched.apk" -o -name "*_merged.apk" \) ! -path "./input/game.apk" | head -n1 || true)
           if [ -z "$PATCHED" ]; then
             echo "::error::Patched APK not found"
             find . -name "*.apk" -ls
