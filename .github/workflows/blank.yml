@@ -34,7 +34,6 @@ jobs:
           sudo apt-get install -y apktool zipalign unzip curl python3 python3-pip
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
           echo "APKSIGNER=$APKSIGNER" >> $GITHUB_ENV
-          echo "APKSIGNER=$APKSIGNER"
 
       - name: 4. Cache APK
         uses: actions/cache@v4
@@ -49,7 +48,6 @@ jobs:
           mkdir -p input
           curl -fL -o apkeep https://github.com/EFForg/apkeep/releases/latest/download/apkeep-x86_64-unknown-linux-gnu
           chmod +x apkeep
-          ./apkeep --version
           ./apkeep -a "$PACKAGE_NAME" -d apk-pure -o 'acknowledge_dangers=true' .
           DOWNLOADED=$(find . -maxdepth 1 \( -name "*.apk" -o -name "*.xapk" -o -name "*.apks" -o -name "*.apkm" \) | head -n1)
           if [ -z "$DOWNLOADED" ]; then
@@ -65,14 +63,12 @@ jobs:
             mv "$DOWNLOADED" "input/game.$EXT"
             echo "INPUT_FILE=input/game.$EXT" >> $GITHUB_ENV
           fi
-          ls -lh input/
 
       - name: 6. Convert XAPK/APKS to APK (if needed)
         if: env.EXT != '' && env.EXT != 'apk'
         run: |
           curl -fL -o APKEditor.jar https://github.com/REAndroid/APKEditor/releases/download/V1.4.9/APKEditor-1.4.9.jar
           java -jar APKEditor.jar m -i "$INPUT_FILE" -o "$INPUT_APK"
-          ls -lh "$INPUT_APK"
 
       - name: 7. Ensure APK exists
         run: |
@@ -92,8 +88,17 @@ jobs:
           sudo ln -sf "$AAPT2" /usr/local/bin/aapt2
           printf '#!/bin/sh\nif [ "$1" = "list-installed" ]; then echo aapt2; fi\nexit 0\n' | sudo tee /usr/local/bin/pkg > /dev/null
           sudo chmod +x /usr/local/bin/pkg
-          pkg list-installed
-          aapt2 version || true
+
+      - name: 8.6. Create termux-wake-lock stub
+        run: |
+          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/termux-wake-lock > /dev/null
+          sudo chmod +x /usr/local/bin/termux-wake-lock
+          termux-wake-lock && echo "termux-wake-lock stub works"
+
+      - name: 8.7. Download APKEditor.jar for Anti-Split
+        run: |
+          curl -fL -o APKEditor.jar https://github.com/REAndroid/APKEditor/releases/download/V1.4.9/APKEditor-1.4.9.jar
+          ls -lh APKEditor.jar
 
       - name: 9. Bypass PairIP via RKPairip (-n)
         env:
