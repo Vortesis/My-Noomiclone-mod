@@ -1,12 +1,14 @@
-name: Bypass PairIP via RKPairip (NoomiClone)
+name: Bypass PairIP and Build APK (NoomiClone)
 
 on:
   workflow_dispatch:
 
 env:
+  TERM: xterm
   PACKAGE_NAME: "com.JamesWest.NoomiClone"
   INPUT_APK: "input/game.apk"
   OUTPUT_APK: "noomiclone_modded.apk"
+  NEW_PACKAGE: ""
   EXT: ""
   INPUT_FILE: ""
   KEYSTORE_FILE: "debug.keystore"
@@ -28,19 +30,28 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: 3. Install tools
+      - name: 3. Install tools and APKEditor
         run: |
           sudo apt-get update
           sudo apt-get install -y apktool zipalign unzip curl python3 python3-pip
+
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
+          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -n1)
+          AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -n1)
+
           echo "APKSIGNER=$APKSIGNER" >> $GITHUB_ENV
+          echo "AAPT=$AAPT" >> $GITHUB_ENV
+          echo "AAPT2=$AAPT2" >> $GITHUB_ENV
+
+          curl -fL -o APKEditor.jar https://github.com/REAndroid/APKEditor/releases/download/V1.4.9/APKEditor-1.4.9.jar
+          ls -lh APKEditor.jar
 
       - name: 4. Cache APK
         uses: actions/cache@v4
         id: apk-cache
         with:
           path: input/game.apk
-          key: apk-${{ env.PACKAGE_NAME }}-apkpure
+          key: apk-${{ env.PACKAGE_NAME }}-apkpure-v2
 
       - name: 5. Download APK (APKPure via apkeep)
         if: steps.apk-cache.outputs.cache-hit != 'true'
@@ -48,14 +59,20 @@ jobs:
           mkdir -p input
           curl -fL -o apkeep https://github.com/EFForg/apkeep/releases/latest/download/apkeep-x86_64-unknown-linux-gnu
           chmod +x apkeep
+          ./apkeep --version
           ./apkeep -a "$PACKAGE_NAME" -d apk-pure -o 'acknowledge_dangers=true' .
-          DOWNLOADED=$(find . -maxdepth 1 \( -name "*.apk" -o -name "*.xapk" -o -name "*.apks" -o -name "*.apkm" \) | head -n1)
+
+          DOWNLOADED=$(find . -maxdepth 1 \( -name "*.apk" -o -name "*.xapk" -o -name "*.apks" -o -name "*.apkm" \) | head -n1 || true)
           if [ -z "$DOWNLOADED" ]; then
             echo "::error::No APK/XAPK downloaded"
+            ls -la
             exit 1
           fi
+
+          echo "Downloaded: $DOWNLOADED"
           EXT="${DOWNLOADED##*.}"
           echo "EXT=$EXT" >> $GITHUB_ENV
+
           if [ "$EXT" = "apk" ]; then
             mv "$DOWNLOADED" "$INPUT_APK"
             echo "INPUT_FILE=$INPUT_APK" >> $GITHUB_ENV
@@ -63,86 +80,100 @@ jobs:
             mv "$DOWNLOADED" "input/game.$EXT"
             echo "INPUT_FILE=input/game.$EXT" >> $GITHUB_ENV
           fi
+          ls -lh input/
 
-      - name: 6. Convert XAPK/APKS to APK (if needed)
+      - name: 6. Convert XAPK/APKS/APKM to APK if needed
         if: env.EXT != '' && env.EXT != 'apk'
         run: |
-          curl -fL -o APKEditor.jar https://github.com/REAndroid/APKEditor/releases/download/V1.4.9/APKEditor-1.4.9.jar
-          java -jar APKEditor.jar m -i "$INPUT_FILE" -o "$INPUT_APK"
+          java -jar APKEditor.jar m -i "$INPUT_FILE" -f -o "$INPUT_APK"
+          ls -lh "$INPUT_APK"
 
-      - name: 7. Ensure APK exists
+      - name: 7. Ensure APK exists and create Termux stubs
         run: |
           if [ ! -f "$INPUT_APK" ]; then
             echo "::error::APK not found at $INPUT_APK"
+            ls -la input/
             exit 1
           fi
 
-      - name: 8. Install RKPairip
+          sudo ln -sf "$AAPT2" /usr/local/bin/aapt2
+          sudo ln -sf "$AAPT" /usr/local/bin/aapt
+
+          printf '#!/bin/sh\nif [ "$1" = "list-installed" ]; then echo aapt2; fi\nexit 0\n' | sudo tee /usr/local/bin/pkg > /dev/null
+          sudo chmod +x /usr/local/bin/pkg
+
+          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/termux-wake-lock > /dev/null
+          sudo chmod +x /usr/local/bin/termux-wake-lock
+
+          echo "Stubs ready:"
+          pkg list-installed
+          termux-wake-lock
+          aapt2 version || true
+
+      - name: 8. Install RKPairip and bypass PairIP if present
         run: |
           pip install --force-reinstall https://github.com/TechnoIndian/RKPairip/archive/refs/heads/main.zip
           RKPairip -C || true
 
-      - name: 8.5. Create Termux stubs (pkg, aapt2, termux-wake-lock)
-        run: |
-          # Симлинк на настоящий aapt2 из Android SDK
-          AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -n1)
-          sudo ln -sf "$AAPT2" /usr/local/bin/aapt2
+          set +e
+          OUTPUT=$(RKPairip -i "$INPUT_APK" -a 2>&1)
+          RC=$?
+          set -e
 
-          # Заглушка pkg
-          printf '#!/bin/sh\nif [ "$1" = "list-installed" ]; then echo aapt2; fi\nexit 0\n' | sudo tee /usr/local/bin/pkg > /dev/null
-          sudo chmod +x /usr/local/bin/pkg
+          echo "$OUTPUT"
+          CLEAN_OUTPUT=$(printf '%s' "$OUTPUT" | sed 's/\x1b\[[0-9;]*m//g')
 
-          # Заглушка termux-wake-lock
-          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/termux-wake-lock > /dev/null
-          sudo chmod +x /usr/local/bin/termux-wake-lock
-
-          echo "Stubs created:"
-          pkg list-installed
-          termux-wake-lock && echo "termux-wake-lock stub works"
-          aapt2 version || true
-
-      - name: 8.7. Download APKEditor.jar for Anti-Split
-        run: |
-          curl -fL -o APKEditor.jar https://github.com/REAndroid/APKEditor/releases/download/V1.4.9/APKEditor-1.4.9.jar
-          ls -lh APKEditor.jar
-
-      - name: 9. Bypass PairIP via RKPairip (APKTool mode)
-        env:
-          TERM: xterm
-        run: |
-          # Для обычного .apk используем -a (APKTool), т.к. -n/-x рассчитаны на контейнеры .apks/.xapk
-          RKPairip -i "$INPUT_APK" -a
-
-      - name: 9.5. Fallback CoreX with .apks
-        if: failure()
-        env:
-          TERM: xterm
-        run: |
-          echo "::warning::APKTool mode failed, trying CoreX with .apks..."
-          cp "$INPUT_APK" "input/game.apks"
-          RKPairip -i "input/game.apks" -x
-
-      - name: 10. Locate patched APK
-        id: locate
-        run: |
-          # RKPairip обычно сохраняет результат с суффиксом _pairip.apk
-          PATCHED=$(find . -maxdepth 3 \( -name "*_pairip.apk" -o -name "*_patched.apk" -o -name "*_merged.apk" \) ! -path "./input/game.apk" | head -n1 || true)
-          if [ -z "$PATCHED" ]; then
-            echo "::error::Patched APK not found"
-            find . -name "*.apk" -ls
-            exit 1
+          if echo "$CLEAN_OUTPUT" | grep -q "Your APK Has No Pairip Protection"; then
+            echo "No PairIP protection detected in this APK. Using original APK."
+            echo "PATCHED=$INPUT_APK" >> $GITHUB_ENV
+          elif [ "$RC" -ne 0 ]; then
+            echo "::error::RKPairip failed with exit code $RC"
+            exit "$RC"
+          else
+            PATCHED=$(find . -maxdepth 3 \( -name "*_pairip.apk" -o -name "*_patched.apk" -o -name "*_merged.apk" -o -name "*_signed.apk" \) ! -path "./input/game.apk" | head -n1 || true)
+            if [ -z "$PATCHED" ]; then
+              echo "::error::RKPairip succeeded but patched APK not found"
+              find . -name "*.apk" -ls
+              exit 1
+            fi
+            echo "PATCHED=$PATCHED" >> $GITHUB_ENV
+            echo "Patched APK: $PATCHED"
           fi
-          echo "PATCHED=$PATCHED" >> $GITHUB_ENV
 
-      - name: 11. Align and sign
+      - name: 9. Optional package rename
+        if: env.NEW_PACKAGE != ''
         run: |
-          zipalign -v 4 "$PATCHED" aligned.apk
+          java -jar APKEditor.jar r -i "$PATCHED" -f -o renamed.apk -rename "$NEW_PACKAGE"
+          echo "PATCHED=renamed.apk" >> $GITHUB_ENV
+          ls -lh renamed.apk
+
+      - name: 10. Align and sign
+        run: |
+          zipalign -v -p 4 "$PATCHED" aligned.apk
+
           if [ ! -f "$KEYSTORE_FILE" ]; then
-            keytool -genkey -v -keystore "$KEYSTORE_FILE" -storepass "$KEYSTORE_PASS" -alias "$KEY_ALIAS" -keypass "$KEY_PASS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+            keytool -genkey -v \
+              -keystore "$KEYSTORE_FILE" \
+              -storepass "$KEYSTORE_PASS" \
+              -alias "$KEY_ALIAS" \
+              -keypass "$KEY_PASS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
           fi
-          "$APKSIGNER" sign --ks "$KEYSTORE_FILE" --ks-key-alias "$KEY_ALIAS" --ks-pass "pass:$KEYSTORE_PASS" --key-pass "pass:$KEY_PASS" --out "$OUTPUT_APK" aligned.apk
 
-      - name: 12. Upload artifact
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE_FILE" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$KEYSTORE_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --out "$OUTPUT_APK" \
+            aligned.apk
+
+          "$APKSIGNER" verify --verbose "$OUTPUT_APK"
+          "$AAPT" dump badging "$OUTPUT_APK" | grep -E 'package:|application-label:' || true
+          ls -lh "$OUTPUT_APK"
+
+      - name: 11. Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: noomiclone-modded-apk
