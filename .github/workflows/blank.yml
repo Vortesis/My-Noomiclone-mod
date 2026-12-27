@@ -6,6 +6,11 @@ on:
 env:
   TERM: xterm
   PACKAGE_NAME: "com.JamesWest.NoomiClone"
+
+  # Если есть рабочая ссылка на APK/XAPK с другого источника — вставь сюда.
+  # Пример: "https://.../NoomiClone.xapk" или прямая ссылка на .apk
+  CUSTOM_URL: ""
+
   OUTPUT_APK: "noomiclone_universal_modded.apk"
   KEYSTORE_FILE: "debug.keystore"
   KEYSTORE_PASS: "android"
@@ -26,78 +31,182 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: 3. Install tools
+      - name: 3. Install tools and APKEditor
         run: |
           sudo apt-get update
-          sudo apt-get install -y apktool zipalign unzip curl python3 python3-pip
+          sudo apt-get install -y apktool zipalign unzip curl python3 python3-pip file
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
           AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -n1)
+          AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -n1)
           echo "APKSIGNER=$APKSIGNER" >> $GITHUB_ENV
           echo "AAPT=$AAPT" >> $GITHUB_ENV
-          curl -fL -o APKEditor.jar https://github.com/REAndroid/APKEditor/releases/download/V1.4.9/APKEditor-1.4.9.jar
+          echo "AAPT2=$AAPT2" >> $GITHUB_ENV
 
-      - name: 4. Download XAPK via apkeep
+          curl -fL -o APKEditor.jar \
+            https://github.com/REAndroid/APKEditor/releases/download/V1.4.9/APKEditor-1.4.9.jar
+          ls -lh APKEditor.jar
+
+      - name: 4. Download source (custom URL or APKPure)
         run: |
           mkdir -p work
-          curl -fL -o apkeep https://github.com/EFForg/apkeep/releases/latest/download/apkeep-x86_64-unknown-linux-gnu
-          chmod +x apkeep
-          ./apkeep -a "$PACKAGE_NAME" -d apk-pure -o 'acknowledge_dangers=true' work/
-          ls -lh work/
+          cd work
 
-      - name: 5. Extract XAPK and merge to universal APK
+          if [ -n "$CUSTOM_URL" ]; then
+            echo "Downloading from CUSTOM_URL: $CUSTOM_URL"
+            curl -fL -o source_file "$CUSTOM_URL"
+          else
+            echo "CUSTOM_URL empty -> downloading via apkeep from APKPure"
+            curl -fL -o ../apkeep \
+              https://github.com/EFForg/apkeep/releases/latest/download/apkeep-x86_64-unknown-linux-gnu
+            chmod +x ../apkeep
+            ../apkeep -a "$PACKAGE_NAME" -d apk-pure -o 'acknowledge_dangers=true' .
+            SRC=$(find . -maxdepth 1 \( -name "*.apk" -o -name "*.xapk" -o -name "*.apks" -o -name "*.apkm" \) | head -n1 || true)
+            if [ -z "$SRC" ]; then
+              echo "::error::apkeep did not produce any APK/XAPK"
+              ls -la
+              exit 1
+            fi
+            mv "$SRC" source_file
+          fi
+
+          echo "File type:"
+          file source_file
+          ls -lh source_file
+
+      - name: 5. Validate archive and inspect contents
         run: |
           cd work
-          XAPK=$(find . -name "*.xapk" -o -name "*.apks" -o -name "*.apkm" | head -n1)
-          echo "Found bundle: $XAPK"
-          mkdir -p extracted
-          unzip -o "$XAPK" -d extracted
-          # Ищем base.apk и все split_config*.apk
-          BASE_APK=$(find extracted -name "*.apk" ! -name "*split*" | head -n1)
-          SPLITS=$(find extracted -name "*split_config*.apk")
-          echo "Base: $BASE_APK"
-          echo "Splits: $SPLITS"
-          # Объединяем всё в один универсальный APK
-          java -jar ../APKEditor.jar m -i "$BASE_APK" $SPLITS -o ../universal.apk
+          if unzip -t source_file > /tmp/unzip_test.log 2>&1; then
+            echo "Archive integrity OK"
+          else
+            echo "::warning::Archive integrity check failed:"
+            cat /tmp/unzip_test.log
+          fi
+
+          mkdir -p extracted apks
+          if unzip -o source_file -d extracted; then
+            echo "Unzipped OK"
+          else
+            echo "Source is not a zip (probably plain APK). Copying as APK."
+            cp source_file apks/source.apk
+          fi
+
+          echo "=== Extracted files ==="
+          find extracted -maxdepth 2 -type f -ls || true
+
+          if [ -f extracted/manifest.json ]; then
+            echo "=== XAPK manifest.json ==="
+            cat extracted/manifest.json
+          fi
+
+          # Собираем все APK (base + config.* / split_*)
+          find extracted -name "*.apk" -exec cp -v {} apks/ \; 2>/dev/null || true
+          if [ -z "$(ls -A apks)" ]; then
+            echo "::error::No APK files found inside source"
+            exit 1
+          fi
+
+          echo "=== APKs to merge ==="
+          ls -lh apks/
+
+      - name: 6. Merge splits into universal APK and verify ABI
+        run: |
+          cd work
+          if [ "$(ls apks/*.apk | wc -l)" -eq 1 ]; then
+            echo "Only one APK found, copying as universal.apk"
+            cp apks/*.apk ../universal.apk
+          else
+            echo "Merging multiple APKs via APKEditor..."
+            java -jar ../APKEditor.jar m -i apks/ -f -o ../universal.apk -extractNativeLibs true
+          fi
+
           cd ..
           ls -lh universal.apk
 
-      - name: 6. Bypass PairIP (if present)
-        run: |
-          pip install --force-reinstall https://github.com/TechnoIndian/RKPairip/archive/refs/heads/main.zip
-          RKPairip -C || true
-          # Заглушки для Termux
-          sudo ln -sf "$AAPT2" /usr/local/bin/aapt2
-          printf '#!/bin/sh\nif [ "$1" = "list-installed" ]; then echo aapt2; fi\nexit 0\n' | sudo tee /usr/local/bin/pkg > /dev/null
-          sudo chmod +x /usr/local/bin/pkg
-          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/termux-wake-lock > /dev/null
-          sudo chmod +x /usr/local/bin/termux-wake-lock
-          set +e
-          OUTPUT=$(RKPairip -i universal.apk -a 2>&1)
-          RC=$?
-          set -e
-          echo "$OUTPUT"
-          if echo "$OUTPUT" | grep -q "Your APK Has No Pairip Protection"; then
-            echo "No PairIP detected, using universal.apk"
-            echo "PATCHED=universal.apk" >> $GITHUB_ENV
-          elif [ "$RC" -ne 0 ]; then
-            echo "RKPairip failed, using universal.apk as fallback"
-            echo "PATCHED=universal.apk" >> $GITHUB_ENV
+          echo "=== Universal APK badging ==="
+          "$AAPT" dump badging universal.apk | grep -E 'package:|native-code:|application-label:' || true
+
+          echo "=== .so libraries inside universal.apk ==="
+          unzip -l universal.apk | grep -E '\.so$' || true
+
+          if unzip -l universal.apk | grep -q 'lib/arm64-v8a/'; then
+            echo "arm64-v8a libs present: OK"
           else
-            PATCHED=$(find . -maxdepth 3 \( -name "*_pairip.apk" -o -name "*_patched.apk" \) | head -n1)
-            echo "PATCHED=$PATCHED" >> $GITHUB_ENV
+            echo "::warning::No lib/arm64-v8a/ found in APK!"
+            echo "::warning::Если телефон 64-битный и без 32-битного режима — установка упадёт с ошибкой совместимости."
           fi
 
-      - name: 7. Align and sign
+      - name: 7. Check and bypass PairIP if present
+        run: |
+          echo "=== Checking for PairIP ==="
+          if unzip -l universal.apk | grep -q "libpairipcore.so"; then
+            echo "PairIP detected! Running RKPairip..."
+            pip install --force-reinstall \
+              https://github.com/TechnoIndian/RKPairip/archive/refs/heads/main.zip
+            RKPairip -C || true
+
+            sudo ln -sf "$AAPT2" /usr/local/bin/aapt2
+            printf '#!/bin/sh\nif [ "$1" = "list-installed" ]; then echo aapt2; fi\nexit 0\n' | sudo tee /usr/local/bin/pkg > /dev/null
+            sudo chmod +x /usr/local/bin/pkg
+            printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/termux-wake-lock > /dev/null
+            sudo chmod +x /usr/local/bin/termux-wake-lock
+
+            set +e
+            OUTPUT=$(RKPairip -i universal.apk -a 2>&1)
+            RC=$?
+            set -e
+            echo "$OUTPUT"
+
+            if echo "$OUTPUT" | grep -q "Your APK Has No Pairip Protection"; then
+              echo "RKPairip reported no PairIP. Using universal.apk."
+              echo "PATCHED=universal.apk" >> $GITHUB_ENV
+            elif [ "$RC" -ne 0 ]; then
+              echo "RKPairip failed (exit $RC). Using universal.apk as fallback."
+              echo "PATCHED=universal.apk" >> $GITHUB_ENV
+            else
+              PATCHED=$(find . -maxdepth 3 \( -name "*_pairip.apk" -o -name "*_patched.apk" -o -name "*_merged.apk" \) ! -path "./universal.apk" | head -n1 || true)
+              if [ -z "$PATCHED" ]; then
+                echo "Patched file not found. Using universal.apk."
+                echo "PATCHED=universal.apk" >> $GITHUB_ENV
+              else
+                echo "PATCHED=$PATCHED" >> $GITHUB_ENV
+                echo "Patched APK: $PATCHED"
+              fi
+            fi
+          else
+            echo "No libpairipcore.so found. PairIP not present."
+            echo "PATCHED=universal.apk" >> $GITHUB_ENV
+          fi
+
+      - name: 8. Align and sign
         run: |
           zipalign -v -p 4 "$PATCHED" aligned.apk
+
           if [ ! -f "$KEYSTORE_FILE" ]; then
-            keytool -genkey -v -keystore "$KEYSTORE_FILE" -storepass "$KEYSTORE_PASS" -alias "$KEY_ALIAS" -keypass "$KEY_PASS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+            keytool -genkey -v \
+              -keystore "$KEYSTORE_FILE" \
+              -storepass "$KEYSTORE_PASS" \
+              -alias "$KEY_ALIAS" \
+              -keypass "$KEY_PASS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
           fi
-          "$APKSIGNER" sign --ks "$KEYSTORE_FILE" --ks-key-alias "$KEY_ALIAS" --ks-pass "pass:$KEYSTORE_PASS" --key-pass "pass:$KEY_PASS" --out "$OUTPUT_APK" aligned.apk
-          "$AAPT" dump badging "$OUTPUT_APK" | grep -E 'package:|native-code:' || true
+
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE_FILE" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$KEYSTORE_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --out "$OUTPUT_APK" \
+            aligned.apk
+
+          echo "=== Final APK info ==="
+          "$AAPT" dump badging "$OUTPUT_APK" | grep -E 'package:|native-code:|application-label:' || true
+          echo "=== Final .so libraries ==="
+          unzip -l "$OUTPUT_APK" | grep -E '\.so$' || true
           ls -lh "$OUTPUT_APK"
 
-      - name: 8. Upload artifact
+      - name: 9. Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: noomiclone-universal-mod
