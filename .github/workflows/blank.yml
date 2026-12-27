@@ -1,4 +1,4 @@
-name: Download NoomiClone arm64 from Trashbox and Build Mod
+name: Build Verified NoomiClone arm64 Mod APK
 
 on:
   workflow_dispatch:
@@ -6,7 +6,7 @@ on:
 env:
   TERM: xterm
   TRASHBOX_URL: "https://trashbox.ru/files30/2786741/com.jameswest.noomiclone_98.xapk/"
-  OUTPUT_APK: "noomiclone_universal_arm64_modded.apk"
+  OUTPUT_APK: "noomiclone_arm64_nopairip.apk"
 
   KEYSTORE_FILE: "debug.keystore"
   KEYSTORE_PASS: "android"
@@ -27,10 +27,10 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: 3. Install tools and APKEditor
+      - name: 3. Install tools, APKEditor, RKPairip
         run: |
           sudo apt-get update
-          sudo apt-get install -y apktool zipalign unzip curl python3 python3-pip
+          sudo apt-get install -y apktool zipalign unzip zip curl python3 python3-pip
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
           AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -n1)
           AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -n1)
@@ -40,13 +40,30 @@ jobs:
 
           curl -fL -o APKEditor.jar \
             https://github.com/REAndroid/APKEditor/releases/download/V1.4.9/APKEditor-1.4.9.jar
+
+          pip install --force-reinstall \
+            https://github.com/TechnoIndian/RKPairip/archive/refs/heads/main.zip
+          RKPairip -C || true
+
+          sudo ln -sf "$AAPT2" /usr/local/bin/aapt2
+          printf '#!/bin/sh\nif [ "$1" = "list-installed" ]; then echo aapt2; fi\nexit 0\n' | sudo tee /usr/local/bin/pkg > /dev/null
+          sudo chmod +x /usr/local/bin/pkg
+          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/termux-wake-lock > /dev/null
+          sudo chmod +x /usr/local/bin/termux-wake-lock
           ls -lh APKEditor.jar
 
-      - name: 4. Download XAPK from Trashbox via JSON extraction
+      - name: 4. Cache Trashbox XAPK
+        uses: actions/cache@v4
+        id: xapk-cache
+        with:
+          path: work/source_file
+          key: trashbox-noomiclone-98-xapk-v1
+
+      - name: 5. Download XAPK from Trashbox
+        if: steps.xapk-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p work
           cd work
-
           python3 <<'PY'
           import re, json, sys, requests
 
@@ -65,7 +82,6 @@ jobs:
 
           data = json.loads(m.group(1))
 
-          # Рекурсивный поиск объектов с file_id и key
           def find_files(obj, results):
               if isinstance(obj, dict):
                   if "file_id" in obj and "key" in obj:
@@ -79,11 +95,6 @@ jobs:
           files = []
           find_files(data, files)
 
-          if not files:
-              print("No files with file_id/key found in JSON. JSON snippet:")
-              print(json.dumps(data, ensure_ascii=False)[:2000])
-              sys.exit(1)
-
           target = None
           for f in files:
               name = f.get("name", "")
@@ -91,12 +102,12 @@ jobs:
                   target = f
                   break
           if not target:
-              print("No XAPK file found among:", [f.get("name") for f in files])
+              print("No XAPK found:", [f.get("name") for f in files])
               sys.exit(1)
 
-          file_id = target.get("file_id")
-          key = target.get("key")
-          name = target.get("name")
+          file_id = target["file_id"]
+          key = target["key"]
+          name = target["name"]
           direct_url = f"https://trashbox.ru/files20/{file_id}_{key}/{name}"
           print("Direct URL:", direct_url)
 
@@ -106,92 +117,137 @@ jobs:
                   for chunk in resp.iter_content(1024*1024):
                       if chunk:
                           f.write(chunk)
-
-          print("Downloaded source_file")
           PY
-
           ls -lh source_file
           file source_file
 
-      - name: 5. Extract and collect APKs
+      - name: 6. Cache merged universal APK
+        uses: actions/cache@v4
+        id: universal-cache
+        with:
+          path: universal.apk
+          key: noomiclone-98-universal-v1
+
+      - name: 7. Merge XAPK to universal APK
+        if: steps.universal-cache.outputs.cache-hit != 'true'
         run: |
           cd work
-          unzip -t source_file > /tmp/unzip_test.log 2>&1 || echo "Archive test failed"
           mkdir -p extracted apks
           unzip -o source_file -d extracted
           find extracted -name "*.apk" -exec cp -v {} apks/ \; 2>/dev/null || true
-          ls -lh apks/
-
-      - name: 6. Merge to universal APK and enforce arm64 check
-        run: |
-          cd work
           if [ "$(ls apks/*.apk | wc -l)" -eq 1 ]; then
             cp apks/*.apk ../universal.apk
           else
             java -jar ../APKEditor.jar m -i apks/ -f -o ../universal.apk -extractNativeLibs true
           fi
-
           cd ..
           ls -lh universal.apk
+          "$AAPT" dump badging universal.apk | grep -E 'package:|native-code:' || true
+          unzip -l universal.apk | grep -q 'lib/arm64-v8a/' || { echo "::error::No arm64-v8a in universal.apk"; exit 1; }
 
-          echo "=== Badging ==="
-          "$AAPT" dump badging universal.apk | grep -E 'package:|native-code:|application-label:' || true
+      - name: 8. Bypass PairIP (try -a, -n, then CoreX -x)
+        run: |
+          set -e
 
-          echo "=== .so libs ==="
-          unzip -l universal.apk | grep -E '\.so$' || true
+          manifest_clean() {
+            local apk="$1"
+            if "$AAPT" dump xmltree "$apk" AndroidManifest.xml 2>/dev/null | grep -qi "pairip"; then
+              return 1
+            fi
+            return 0
+          }
 
-          if unzip -l universal.apk | grep -q 'lib/arm64-v8a/'; then
-            echo "arm64-v8a libraries found: OK"
+          echo "=== Initial manifest PairIP check ==="
+          if manifest_clean universal.apk; then
+            echo "Manifest already has no pairip? (unexpected, continuing to verify)"
           else
-            echo "::error::Still no lib/arm64-v8a/ in the APK. Source did not provide 64-bit build."
+            echo "PairIP detected in manifest"
+          fi
+
+          CANDIDATES=""
+
+          echo "=== Attempt 1: RKPairip -a ==="
+          set +e
+          RKPairip -i universal.apk -a
+          set -e
+          for f in *_pairip.apk *_patched.apk *_merged.apk universal_pairip.apk; do
+            [ -f "$f" ] && CANDIDATES="$CANDIDATES $f"
+          done
+
+          CHOSEN=""
+          for f in $CANDIDATES; do
+            echo "Checking candidate $f..."
+            if manifest_clean "$f"; then
+              CHOSEN="$f"
+              echo "Candidate $f has clean manifest!"
+              break
+            fi
+          done
+
+          if [ -z "$CHOSEN" ]; then
+            echo "=== Attempt 2: RKPairip -n ==="
+            set +e
+            RKPairip -i universal.apk -n
+            set -e
+            for f in *_pairip.apk *_patched.apk *_merged.apk; do
+              [ -f "$f" ] || continue
+              if manifest_clean "$f"; then
+                CHOSEN="$f"
+                echo "Candidate $f (-n) has clean manifest!"
+                break
+              fi
+            done
+          fi
+
+          if [ -z "$CHOSEN" ]; then
+            echo "=== Attempt 3: CoreX -x on original XAPK ==="
+            cp work/source_file work/source_file.xapk
+            set +e
+            RKPairip -i work/source_file.xapk -x
+            set -e
+            for f in $(find . work -maxdepth 3 -name "*.apk" 2>/dev/null); do
+              case "$f" in
+                ./universal.apk|./work/source_file*) continue ;;
+              esac
+              if manifest_clean "$f"; then
+                CHOSEN="$f"
+                echo "Candidate $f (-x) has clean manifest!"
+                break
+              fi
+            done
+          fi
+
+          if [ -z "$CHOSEN" ]; then
+            echo "::error::PairIP still present in manifest after all RKPairip attempts."
+            echo "Listing APKs for debug:"
+            find . -name "*.apk" -ls
             exit 1
           fi
 
-      - name: 7. Check and bypass PairIP if present
+          echo "Chosen patched APK: $CHOSEN"
+          cp "$CHOSEN" patched_clean.apk
+
+      - name: 9. Strip armeabi-v7a to shrink APK
         run: |
-          echo "=== Checking for PairIP ==="
-          if unzip -l universal.apk | grep -q "libpairipcore.so"; then
-            echo "PairIP detected! Running RKPairip..."
-            pip install --force-reinstall \
-              https://github.com/TechnoIndian/RKPairip/archive/refs/heads/main.zip
-            RKPairip -C || true
+          cp patched_clean.apk shrink.apk
+          zip -d shrink.apk "lib/armeabi-v7a/*" >/dev/null 2>&1 || true
+          zip -d shrink.apk "META-INF/*" >/dev/null 2>&1 || true
+          ls -lh shrink.apk
 
-            sudo ln -sf "$AAPT2" /usr/local/bin/aapt2
-            printf '#!/bin/sh\nif [ "$1" = "list-installed" ]; then echo aapt2; fi\nexit 0\n' | sudo tee /usr/local/bin/pkg > /dev/null
-            sudo chmod +x /usr/local/bin/pkg
-            printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/termux-wake-lock > /dev/null
-            sudo chmod +x /usr/local/bin/termux-wake-lock
-
-            set +e
-            OUTPUT=$(RKPairip -i universal.apk -a 2>&1)
-            RC=$?
-            set -e
-            echo "$OUTPUT"
-
-            if echo "$OUTPUT" | grep -q "Your APK Has No Pairip Protection"; then
-              echo "RKPairip says no PairIP. Using universal.apk."
-              echo "PATCHED=universal.apk" >> $GITHUB_ENV
-            elif [ "$RC" -ne 0 ]; then
-              echo "::error::RKPairip failed with exit code $RC"
-              exit $RC
-            else
-              PATCHED=$(find . -maxdepth 3 \( -name "*_pairip.apk" -o -name "*_patched.apk" -o -name "*_merged.apk" \) ! -path "./universal.apk" | head -n1 || true)
-              if [ -z "$PATCHED" ]; then
-                echo "::error::RKPairip succeeded but patched APK not found"
-                find . -name "*.apk" -ls
-                exit 1
-              fi
-              echo "PATCHED=$PATCHED" >> $GITHUB_ENV
-              echo "Patched APK: $PATCHED"
-            fi
-          else
-            echo "No libpairipcore.so found. PairIP not present."
-            echo "PATCHED=universal.apk" >> $GITHUB_ENV
+          echo "=== Final manifest PairIP check ==="
+          if "$AAPT" dump xmltree shrink.apk AndroidManifest.xml 2>/dev/null | grep -qi "pairip"; then
+            echo "::error::PairIP is still in AndroidManifest.xml! Aborting."
+            exit 1
           fi
+          echo "Manifest PairIP check: OK"
 
-      - name: 8. Align and sign
+          echo "=== arm64 libs check ==="
+          unzip -l shrink.apk | grep -q "lib/arm64-v8a/libil2cpp.so" || { echo "::error::libil2cpp.so missing"; exit 1; }
+          unzip -l shrink.apk | grep -E 'lib/arm64-v8a/.*\.so$' || true
+
+      - name: 10. Align, sign, verify
         run: |
-          zipalign -v -p 4 "$PATCHED" aligned.apk
+          zipalign -v -p 4 shrink.apk aligned.apk
 
           if [ ! -f "$KEYSTORE_FILE" ]; then
             keytool -genkey -v \
@@ -211,14 +267,12 @@ jobs:
             --out "$OUTPUT_APK" \
             aligned.apk
 
-          echo "=== Final badging ==="
+          "$APKSIGNER" verify --verbose "$OUTPUT_APK"
           "$AAPT" dump badging "$OUTPUT_APK" | grep -E 'package:|native-code:|application-label:' || true
-          echo "=== Final arm64 libs ==="
-          unzip -l "$OUTPUT_APK" | grep -E 'lib/arm64-v8a/.*\.so$' || true
           ls -lh "$OUTPUT_APK"
 
-      - name: 9. Upload artifact
+      - name: 11. Upload verified artifact
         uses: actions/upload-artifact@v4
         with:
-          name: noomiclone-arm64-mod
+          name: noomiclone-arm64-verified
           path: ${{ env.OUTPUT_APK }}
