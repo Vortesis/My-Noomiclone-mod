@@ -1,4 +1,4 @@
-name: Build Universal NoomiClone arm64 APK
+name: Download NoomiClone from Trashbox and Build arm64 Mod
 
 on:
   workflow_dispatch:
@@ -6,11 +6,9 @@ on:
 env:
   TERM: xterm
   PACKAGE_NAME: "com.JamesWest.NoomiClone"
-
-  # Если есть прямая ссылка на arm64 XAPK/APK с другого источника — вставь сюда
-  CUSTOM_URL: ""
-
+  TRASHBOX_URL: "https://trashbox.ru/link/noomiclone-android"
   OUTPUT_APK: "noomiclone_universal_arm64_modded.apk"
+
   KEYSTORE_FILE: "debug.keystore"
   KEYSTORE_PASS: "android"
   KEY_ALIAS: "androiddebugkey"
@@ -33,7 +31,7 @@ jobs:
       - name: 3. Install tools and APKEditor
         run: |
           sudo apt-get update
-          sudo apt-get install -y apktool zipalign unzip curl python3 python3-pip file
+          sudo apt-get install -y apktool zipalign unzip curl python3 python3-pip
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
           AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -n1)
           AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -n1)
@@ -45,101 +43,70 @@ jobs:
             https://github.com/REAndroid/APKEditor/releases/download/V1.4.9/APKEditor-1.4.9.jar
           ls -lh APKEditor.jar
 
-      - name: 4. Download arm64 source
+      - name: 4. Setup Playwright
+        run: |
+          npm init -y
+          npm install playwright
+          npx playwright install chromium --with-deps
+
+      - name: 5. Download XAPK from Trashbox via Playwright
+        run: |
+          cat > download_trashbox.js <<'EOF'
+          const { chromium } = require('playwright');
+
+          (async () => {
+            const browser = await chromium.launch({ headless: true });
+            const page = await browser.newPage();
+
+            console.log('Opening Trashbox page...');
+            await page.goto(process.env.TRASHBOX_URL, { waitUntil: 'networkidle', timeout: 60000 });
+
+            // Ищем кнопку скачивания (текст "Скачать" или "Download")
+            const downloadPromise = page.waitForEvent('download', { timeout: 120000 });
+
+            // Пробуем несколько селекторов
+            const selectors = [
+              'a:has-text("Скачать")',
+              'button:has-text("Скачать")',
+              'a[href*="download"]',
+              'a.download-link'
+            ];
+
+            let clicked = false;
+            for (const sel of selectors) {
+              const el = await page.$(sel);
+              if (el) {
+                console.log('Clicking selector:', sel);
+                await el.click();
+                clicked = true;
+                break;
+              }
+            }
+
+            if (!clicked) {
+              console.log('No download button found by selectors, trying text="Скачать"');
+              await page.click('text=Скачать', { timeout: 10000 });
+            }
+
+            const download = await downloadPromise;
+            const suggested = download.suggestedFilename();
+            console.log('Downloading:', suggested);
+
+            await download.saveAs('noomiclone_trashbox.xapk');
+            console.log('Saved as noomiclone_trashbox.xapk');
+
+            await browser.close();
+          })();
+          EOF
+
+          node download_trashbox.js
+          ls -lh noomiclone_trashbox.xapk
+
+      - name: 6. Extract and collect APKs
         run: |
           mkdir -p work
           cd work
-
-          if [ -n "$CUSTOM_URL" ]; then
-            echo "Downloading from CUSTOM_URL..."
-            curl -fL -A "Mozilla/5.0 (Linux; Android 14)" -o source_file "$CUSTOM_URL"
-          else
-            echo "Trying APKPure direct arm64-v8a link..."
-            UA="Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
-            for URL in \
-              "https://d.apkpure.com/b/XAPK/${PACKAGE_NAME}?version=latest&nc=arm64-v8a" \
-              "https://d.apkpure.com/b/APK/${PACKAGE_NAME}?version=latest&nc=arm64-v8a"
-            do
-              echo "Trying: $URL"
-              if curl -fL -A "$UA" -o source_file "$URL"; then
-                if file source_file | grep -qiE 'zip|android'; then
-                  echo "Downloaded candidate from $URL"
-                  break
-                fi
-              fi
-              rm -f source_file
-            done
-
-            if [ ! -f source_file ]; then
-              echo "Direct link failed, querying pureapk API..."
-              cat > /tmp/fetch_arm64.py <<'PY'
-          import json, sys, requests
-
-          pkg = sys.argv[1]
-          out = sys.argv[2]
-
-          headers = {
-              "User-Agent": "APKPure/3.19.35 (AUTOHAL)",
-              "Ual-Access-Businessid": "projecta",
-              "Accept": "application/json",
-          }
-          url = f"https://api.pureapk.com/m/v3/cms/app_version?hl=en-US&package_name={pkg}"
-          r = requests.get(url, headers=headers, timeout=30)
-          r.raise_for_status()
-          data = r.json()
-
-          candidates = []
-          def walk(obj):
-              if isinstance(obj, dict):
-                  # собираем возможные поля URL
-                  urls = []
-                  for k in ("download_url", "url", "link"):
-                      v = obj.get(k)
-                      if isinstance(v, str) and v.startswith("http"):
-                          urls.append(v)
-                  if urls:
-                      blob = json.dumps(obj, ensure_ascii=False).lower()
-                      score = 0
-                      if "arm64" in blob or "v8a" in blob:
-                          score += 10
-                      if "xapk" in blob or "universal" in blob:
-                          score += 5
-                      if "armeabi-v7a" in blob or "v7a" in blob:
-                          score -= 10
-                      for u in urls:
-                          candidates.append((score, u))
-                  for v in obj.values():
-                      walk(v)
-              elif isinstance(obj, list):
-                  for v in obj:
-                      walk(v)
-
-          walk(data)
-          candidates.sort(key=lambda x: x[0], reverse=True)
-          if not candidates:
-              print("No download URLs found in API response", file=sys.stderr)
-              sys.exit(1)
-          best = candidates[0][1]
-          print(f"Selected URL (score={candidates[0][0]}): {best}")
-          with open(out, "wb") as f:
-              with requests.get(best, headers={"User-Agent": headers["User-Agent"]}, stream=True, timeout=60) as resp:
-                  resp.raise_for_status()
-                  for chunk in resp.iter_content(1024 * 1024):
-                      if chunk:
-                          f.write(chunk)
-          PY
-              python3 /tmp/fetch_arm64.py "$PACKAGE_NAME" source_file
-            fi
-          fi
-
-          echo "File type:"
-          file source_file
-          ls -lh source_file
-
-      - name: 5. Extract and collect APKs
-        run: |
-          cd work
-          if unzip -t source_file > /tmp/unzip_test.log 2>&1; then
+          if unzip -t ../noomiclone_trashbox.xapk > /tmp/unzip_test.log 2>&1; then
             echo "Archive OK"
           else
             echo "::warning::unzip -t failed:"
@@ -147,25 +114,12 @@ jobs:
           fi
 
           mkdir -p extracted apks
-          if unzip -o source_file -d extracted; then
-            echo "Unzipped"
-          else
-            echo "Not a zip, treating as plain APK"
-            cp source_file apks/source.apk
-          fi
-
-          echo "=== Extracted files ==="
-          find extracted -maxdepth 2 -type f -ls || true
-
-          if [ -f extracted/manifest.json ]; then
-            echo "=== manifest.json ==="
-            cat extracted/manifest.json
-          fi
-
+          unzip -o ../noomiclone_trashbox.xapk -d extracted
           find extracted -name "*.apk" -exec cp -v {} apks/ \; 2>/dev/null || true
+          echo "=== APKs to merge ==="
           ls -lh apks/
 
-      - name: 6. Merge to universal APK and enforce arm64 check
+      - name: 7. Merge to universal APK and enforce arm64 check
         run: |
           cd work
           if [ "$(ls apks/*.apk | wc -l)" -eq 1 ]; then
@@ -190,7 +144,7 @@ jobs:
             exit 1
           fi
 
-      - name: 7. Check and bypass PairIP if present
+      - name: 8. Check and bypass PairIP if present
         run: |
           echo "=== Checking for PairIP ==="
           if unzip -l universal.apk | grep -q "libpairipcore.so"; then
@@ -232,7 +186,7 @@ jobs:
             echo "PATCHED=universal.apk" >> $GITHUB_ENV
           fi
 
-      - name: 8. Align and sign
+      - name: 9. Align and sign
         run: |
           zipalign -v -p 4 "$PATCHED" aligned.apk
 
@@ -260,7 +214,7 @@ jobs:
           unzip -l "$OUTPUT_APK" | grep -E 'lib/arm64-v8a/.*\.so$' || true
           ls -lh "$OUTPUT_APK"
 
-      - name: 9. Upload artifact
+      - name: 10. Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: noomiclone-arm64-mod
