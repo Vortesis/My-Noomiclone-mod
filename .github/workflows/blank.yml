@@ -1,4 +1,4 @@
-name: Download NoomiClone from Trashbox and Build arm64 Mod
+name: Download NoomiClone arm64 from APKFab and Build Mod
 
 on:
   workflow_dispatch:
@@ -6,7 +6,7 @@ on:
 env:
   TERM: xterm
   PACKAGE_NAME: "com.JamesWest.NoomiClone"
-  TRASHBOX_URL: "https://trashbox.ru/link/noomiclone-android"
+  APKFAB_URL: "https://apkfab.com/noomiclone/com.JamesWest.NoomiClone"
   OUTPUT_APK: "noomiclone_universal_arm64_modded.apk"
 
   KEYSTORE_FILE: "debug.keystore"
@@ -49,27 +49,29 @@ jobs:
           npm install playwright
           npx playwright install chromium --with-deps
 
-      - name: 5. Download XAPK from Trashbox via Playwright
+      - name: 5. Download XAPK from APKFab via Playwright
         run: |
-          cat > download_trashbox.js <<'EOF'
+          cat > download_apkfab.js <<'EOF'
           const { chromium } = require('playwright');
 
           (async () => {
             const browser = await chromium.launch({ headless: true });
-            const page = await browser.newPage();
+            const context = await browser.newContext({
+              userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
+            });
+            const page = await context.newPage();
 
-            console.log('Opening Trashbox page...');
-            await page.goto(process.env.TRASHBOX_URL, { waitUntil: 'networkidle', timeout: 60000 });
+            console.log('Opening APKFab page...');
+            await page.goto(process.env.APKFAB_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
 
-            // Ищем кнопку скачивания (текст "Скачать" или "Download")
-            const downloadPromise = page.waitForEvent('download', { timeout: 120000 });
+            // APKFab обычно использует кнопку "Download APK" или "Download XAPK"
+            const downloadPromise = page.waitForEvent('download', { timeout: 180000 });
 
-            // Пробуем несколько селекторов
             const selectors = [
-              'a:has-text("Скачать")',
-              'button:has-text("Скачать")',
-              'a[href*="download"]',
-              'a.download-link'
+              'a:has-text("Download APK")',
+              'a:has-text("Download XAPK")',
+              'a.download-button',
+              'a[href*="download"]'
             ];
 
             let clicked = false;
@@ -84,29 +86,29 @@ jobs:
             }
 
             if (!clicked) {
-              console.log('No download button found by selectors, trying text="Скачать"');
-              await page.click('text=Скачать', { timeout: 10000 });
+              console.log('No download button found, trying generic download link...');
+              await page.click('a[href*=".xapk"]', { timeout: 10000 });
             }
 
             const download = await downloadPromise;
             const suggested = download.suggestedFilename();
             console.log('Downloading:', suggested);
 
-            await download.saveAs('noomiclone_trashbox.xapk');
-            console.log('Saved as noomiclone_trashbox.xapk');
+            await download.saveAs('noomiclone_apkfab.xapk');
+            console.log('Saved as noomiclone_apkfab.xapk');
 
             await browser.close();
           })();
           EOF
 
-          node download_trashbox.js
-          ls -lh noomiclone_trashbox.xapk
+          node download_apkfab.js
+          ls -lh noomiclone_apkfab.xapk
 
       - name: 6. Extract and collect APKs
         run: |
           mkdir -p work
           cd work
-          if unzip -t ../noomiclone_trashbox.xapk > /tmp/unzip_test.log 2>&1; then
+          if unzip -t ../noomiclone_apkfab.xapk > /tmp/unzip_test.log 2>&1; then
             echo "Archive OK"
           else
             echo "::warning::unzip -t failed:"
@@ -114,7 +116,7 @@ jobs:
           fi
 
           mkdir -p extracted apks
-          unzip -o ../noomiclone_trashbox.xapk -d extracted
+          unzip -o ../noomiclone_apkfab.xapk -d extracted
           find extracted -name "*.apk" -exec cp -v {} apks/ \; 2>/dev/null || true
           echo "=== APKs to merge ==="
           ls -lh apks/
