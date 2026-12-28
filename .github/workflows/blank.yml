@@ -1,4 +1,4 @@
-name: Build and Test NoomiClone APK on Android 16
+name: Build and Test NoomiClone APK on Android 16 (Manual PairIP Fallback)
 
 on:
   workflow_dispatch:
@@ -26,7 +26,7 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: 3. Install tools (apktool, zipalign, APKEditor, RKPairip)
+      - name: 3. Install tools
         run: |
           sudo apt-get update
           sudo apt-get install -y apktool zipalign unzip zip curl python3 python3-pip
@@ -113,50 +113,106 @@ jobs:
           aapt dump badging universal.apk | grep -E 'package:|native-code:' || true
           unzip -l universal.apk | grep -q 'lib/arm64-v8a/' || { echo "::error::No arm64-v8a in universal.apk"; exit 1; }
 
-      - name: 8. Bypass PairIP (try -a, -n, then CoreX -x)
+      - name: 8. Bypass PairIP (RKPairip + manual fallback)
         run: |
           set -e
+
+          # --- Точная проверка: ищем именно класс Application от PairIP в манифесте ---
           manifest_clean() {
             local apk="$1"
-            if aapt dump xmltree "$apk" AndroidManifest.xml 2>/dev/null | grep -qi "pairip"; then
-              return 1
+            # Проверяем, есть ли в манифесте атрибут android:name с com.pairip.application.Application
+            if "$AAPT" dump xmltree "$apk" AndroidManifest.xml 2>/dev/null | grep -q "android:name=\"com.pairip.application.Application\""; then
+              return 1  # защита присутствует
             fi
-            return 0
+            return 0  # защита отсутствует
           }
+
           echo "=== Initial manifest PairIP check ==="
-          manifest_clean universal.apk && echo "Manifest clean initially" || echo "PairIP detected in manifest"
+          if manifest_clean universal.apk; then
+            echo "Manifest clean initially (no PairIP Application class)."
+            echo "PATCHED=universal.apk" >> $GITHUB_ENV
+            exit 0
+          else
+            echo "PairIP Application class detected in manifest."
+          fi
 
           CHOSEN=""
+
+          # --- Попытка 1: RKPairip -a ---
           echo "=== Attempt 1: RKPairip -a ==="
           set +e; RKPairip -i universal.apk -a; set -e
           for f in *_pairip.apk *_patched.apk *_merged.apk universal_pairip.apk; do
             [ -f "$f" ] || continue
-            if manifest_clean "$f"; then CHOSEN="$f"; break; fi
+            if manifest_clean "$f"; then CHOSEN="$f"; echo "Success with -a: $f"; break; fi
           done
 
+          # --- Попытка 2: RKPairip -d (удаление проверки подписи) ---
           if [ -z "$CHOSEN" ]; then
-            echo "=== Attempt 2: RKPairip -n ==="
+            echo "=== Attempt 2: RKPairip -a -d ==="
+            set +e; RKPairip -i universal.apk -a -d; set -e
+            for f in *_pairip.apk *_patched.apk *_merged.apk universal_pairip.apk; do
+              [ -f "$f" ] || continue
+              if manifest_clean "$f"; then CHOSEN="$f"; echo "Success with -a -d: $f"; break; fi
+            done
+          fi
+
+          # --- Попытка 3: RKPairip -n (новый метод) ---
+          if [ -z "$CHOSEN" ]; then
+            echo "=== Attempt 3: RKPairip -n ==="
             set +e; RKPairip -i universal.apk -n; set -e
             for f in *_pairip.apk *_patched.apk *_merged.apk; do
               [ -f "$f" ] || continue
-              if manifest_clean "$f"; then CHOSEN="$f"; break; fi
+              if manifest_clean "$f"; then CHOSEN="$f"; echo "Success with -n: $f"; break; fi
             done
           fi
 
+          # --- Попытка 4: Ручной патч (bypass_libpairipcore) ---
           if [ -z "$CHOSEN" ]; then
-            echo "=== Attempt 3: CoreX -x on original XAPK ==="
-            cp work/source_file work/source_file.xapk
-            set +e; RKPairip -i work/source_file.xapk -x; set -e
-            for f in $(find . work -maxdepth 3 -name "*.apk" 2>/dev/null); do
-              case "$f" in ./universal.apk|./work/source_file*) continue ;; esac
-              if manifest_clean "$f"; then CHOSEN="$f"; break; fi
-            done
+            echo "=== Attempt 4: Manual patch (bypass_libpairipcore) ==="
+            rm -rf manual_patch && mkdir manual_patch
+            cd manual_patch
+
+            # Декомпилируем universal.apk
+            apktool d ../universal.apk -o decoded
+
+            # Ищем smali-файл, содержащий com/pairip/application/Application
+            PAIRIP_SMALI=$(grep -rl "com/pairip/application/Application" decoded/smali* 2>/dev/null | head -n1 || true)
+            if [ -z "$PAIRIP_SMALI" ]; then
+              echo "::error::PairIP smali file not found for manual patch."
+              exit 1
+            fi
+
+            # Извлекаем реальный класс Application из строки .super
+            REAL_CLASS_PATH=$(grep -m1 '^\.super ' "$PAIRIP_SMALI" | sed 's/^\.super //; s/[[:space:]]*$//')
+            if [ -z "$REAL_CLASS_PATH" ]; then
+              echo "::error::Could not determine real Application class from .super"
+              exit 1
+            fi
+            REAL_CLASS_NAME=$(echo "$REAL_CLASS_PATH" | sed 's/^L//; s/;$//; s/\//./g')
+            echo "Real Application class: $REAL_CLASS_NAME"
+
+            # Заменяем в AndroidManifest.xml
+            sed -i "s/com\.pairip\.application\.Application/$REAL_CLASS_NAME/g" decoded/AndroidManifest.xml
+
+            # Собираем APK
+            apktool b decoded -o ../universal_manual.apk
+
+            # Запускаем crc32_patcher.py
+            curl -fL -o crc32_patcher.py https://raw.githubusercontent.com/SafaSafari/bypass_libpairipcore/main/crc32_patcher.py
+            python3 crc32_patcher.py ../universal_manual.apk ../universal.apk
+
+            cd ..
+            if manifest_clean universal_manual.apk; then
+              CHOSEN="universal_manual.apk"
+              echo "Success with manual patch."
+            fi
           fi
 
           if [ -z "$CHOSEN" ]; then
-            echo "::error::PairIP still present after all RKPairip attempts."
+            echo "::error::PairIP still present after all attempts."
             exit 1
           fi
+
           echo "Chosen patched APK: $CHOSEN"
           cp "$CHOSEN" patched_clean.apk
 
