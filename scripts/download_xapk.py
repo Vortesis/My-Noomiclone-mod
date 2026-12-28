@@ -29,7 +29,7 @@ if not target:
     sys.exit("No XAPK found")
 
 direct = f"https://trashbox.ru/files20/{target['file_id']}_{target['key']}/{target['name']}"
-with requests.get(direct, headers=headers, stream=True, timeout=120) as r:
+with requests.get(direct, headers=headers, stream=True, timeout=180) as r:
     r.raise_for_status()
     with open(out, "wb") as f:
         for chunk in r.iter_content(1024 * 1024):
