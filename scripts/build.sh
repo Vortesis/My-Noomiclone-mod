@@ -74,7 +74,7 @@ else
     echo "Trying manual .super replacement..."
     rm -rf manual_patch && mkdir manual_patch
     cd manual_patch
-    apktool d ../universal.apk -o decoded
+    apktool d -f ../universal.apk -o decoded
     PAIRIP_SMALI=$(grep -rl "com/pairip/application/Application" decoded/smali* 2>/dev/null | head -n1 || true)
     if [ -n "$PAIRIP_SMALI" ]; then
       REAL_CLASS_PATH=$(grep -m1 '^\.super ' "$PAIRIP_SMALI" | awk '{print $2}')
