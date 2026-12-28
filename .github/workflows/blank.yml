@@ -34,34 +34,33 @@ jobs:
       - name: Build APK
         run: bash scripts/build.sh
 
-      - name: Cache AVD
-        uses: actions/cache@v4
-        id: avd-cache
-        with:
-          path: |
-            ~/.android/avd/*
-            ~/.android/adb*
-          key: avd-api36-v1
+      - name: Check KVM and emulator
+        run: |
+          ls -l /dev/kvm || echo "NO KVM"
+          "$ANDROID_HOME/emulator/emulator" -accel-check || true
+          df -h
 
-      - name: Test on Android 16
+      - name: Test on Android 15 (API 35)
         uses: ReactiveCircus/android-emulator-runner@v2
         with:
-          api-level: 36
+          api-level: 35
           target: google_apis
           arch: x86_64
-          profile: pixel_7
-          avd-name: noomi-api36
-          force-avd-creation: false
-          emulator-options: "-no-snapshot-load -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim"
+          profile: pixel_6
+          avd-name: noomi-api35
+          force-avd-creation: true
+          emulator-options: "-no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -memory 2048"
           disable-animations: true
           script: bash scripts/test_emu.sh
 
-      - name: Upload screenshot
+      - name: Upload screenshot and logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: screenshot
-          path: screenshot.png
+          name: android-test-results
+          path: |
+            screenshot.png
+            full_logcat.txt
 
       - name: Upload APK
         if: always()
