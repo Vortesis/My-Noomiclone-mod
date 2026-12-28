@@ -208,39 +208,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: noomiclone-arm64-final
-          path: ${{ env.OUTPUT_APK }} activity: $LAUNCH_ACTIVITY"
-          adb shell am start -n "$PACKAGE_NAME/$LAUNCH_ACTIVITY" || adb shell monkey -p "$PACKAGE_NAME" 1
-          sleep 10
-          adb exec-out screencap -p > screenshot.png
-          ls -lh screenshot.png
-          adb logcat -d -t 300 | grep -iE "pairip|play|fatal exception" || true
-          echo "Test finished."
-          EOF
-          chmod +x run_emulator_test.sh
-
-      - name: 13. Run Android 16 emulator and test APK
-        uses: ReactiveCircus/android-emulator-runner@v2
-        with:
-          api-level: 36
-          target: google_apis
-          arch: x86_64
-          profile: pixel_7
-          avd-name: noomi-api36
-          force-avd-creation: false
-          emulator-options: "-no-snapshot-load -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none"
-          disable-animations: true
-          script: bash run_emulator_test.sh
-
-      - name: 14. Upload screenshot artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: android-16-test-screenshot
-          path: screenshot.png
-
-      - name: 15. Upload final APK artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: noomiclone-arm64-final
           path: ${{ env.OUTPUT_APK }}
