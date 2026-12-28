@@ -5,17 +5,16 @@ on:
 
 env:
   TERM: xterm
-  OUTPUT_APK: "noomiclone_arm64_nopairip.apk"
-  PACKAGE_NAME: "com.JamesWest.NoomiClone"
-  KEYSTORE_FILE: "debug.keystore"
-  KEYSTORE_PASS: "android"
-  KEY_ALIAS: "androiddebugkey"
-  KEY_PASS: "android"
+  OUTPUT_APK: noomiclone_arm64_nopairip.apk
+  PACKAGE_NAME: com.JamesWest.NoomiClone
+  KEYSTORE_FILE: debug.keystore
+  KEYSTORE_PASS: android
+  KEY_ALIAS: androiddebugkey
+  KEY_PASS: android
 
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
-
     steps:
       - name: 1. Checkout
         uses: actions/checkout@v4
@@ -46,55 +45,28 @@ jobs:
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/termux-wake-lock > /dev/null
           sudo chmod +x /usr/local/bin/termux-wake-lock
 
-      - name: 4. Cache Trashbox XAPK
+      - name: 4. Cache XAPK
         uses: actions/cache@v4
-        id: xapk-cache-main
+        id: xapk-cache
         with:
           path: work/source_file
           key: trashbox-noomiclone-98-xapk-v1
 
-      - name: 5. Download XAPK from Trashbox
-        if: steps.xapk-cache-main.outputs.cache-hit != 'true'
+      - name: 5. Download XAPK
+        if: steps.xapk-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p work
-          cd work
-          python3 <<'PY'
-          import re, json, sys, requests
-          url = "https://trashbox.ru/files30/2786741/com.jameswest.noomiclone_98.xapk/"
-          headers = {"User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"}
-          r = requests.get(url, headers=headers, timeout=30)
-          r.raise_for_status()
-          html = r.text
-          m = re.search(r'myfiles_json\s*=\s*(\{.*?\});', html, re.S)
-          if not m: sys.exit("myfiles_json not found")
-          data = json.loads(m.group(1))
-          def find_files(obj, results):
-              if isinstance(obj, dict):
-                  if "file_id" in obj and "key" in obj: results.append(obj)
-                  for v in obj.values(): find_files(v, results)
-              elif isinstance(obj, list):
-                  for v in obj: find_files(v, results)
-          files = []
-          find_files(data, files)
-          target = next((f for f in files if f.get("name","").endswith(".xapk")), None)
-          if not target: sys.exit("No XAPK found")
-          direct_url = f"https://trashbox.ru/files20/{target['file_id']}_{target['key']}/{target['name']}"
-          with requests.get(direct_url, headers=headers, stream=True, timeout=60) as resp:
-              resp.raise_for_status()
-              with open("source_file", "wb") as f:
-                  for chunk in resp.iter_content(1024*1024):
-                      if chunk: f.write(chunk)
-          PY
+          python3 scripts/download_xapk.py work/source_file
 
-      - name: 6. Cache merged universal APK
+      - name: 6. Cache universal APK
         uses: actions/cache@v4
-        id: universal-cache-main
+        id: universal-cache
         with:
           path: universal.apk
           key: noomiclone-98-universal-v1
 
-      - name: 7. Merge XAPK to universal APK
-        if: steps.universal-cache-main.outputs.cache-hit != 'true'
+      - name: 7. Merge XAPK
+        if: steps.universal-cache.outputs.cache-hit != 'true'
         run: |
           cd work
           mkdir -p extracted apks
@@ -108,53 +80,48 @@ jobs:
           cd ..
           ls -lh universal.apk
           aapt dump badging universal.apk | grep -E 'package:|native-code:' || true
-          unzip -l universal.apk | grep -q 'lib/arm64-v8a/' || { echo "::error::No arm64-v8a in universal.apk"; exit 1; }
+          unzip -l universal.apk | grep -q 'lib/arm64-v8a/' || { echo "::error::No arm64-v8a"; exit 1; }
 
       - name: 8. Bypass PairIP
         run: |
           set -e
           has_pairip() {
             local apk="$1"
-            if "$AAPT" dump xmltree "$apk" AndroidManifest.xml 2>/dev/null | grep -q "com.pairip.application.Application"; then return 0; fi
-            if unzip -l "$apk" 2>/dev/null | grep -q "libpairipcore.so"; then return 0; fi
+            if "$AAPT" dump xmltree "$apk" AndroidManifest.xml 2>/dev/null | grep -q "com.pairip"; then return 0; fi
+            if unzip -l "$apk" 2>/dev/null | grep -qi "pairip"; then return 0; fi
             if unzip -p "$apk" classes.dex 2>/dev/null | strings | grep -q "com/pairip/"; then return 0; fi
             return 1
           }
-
           if ! has_pairip universal.apk; then
-            echo "No PairIP detected. Using universal.apk."
+            echo "No PairIP detected"
             cp universal.apk patched_clean.apk
             exit 0
           fi
-
           CHOSEN=""
-          echo "=== Attempt 1: RKPairip -a ==="
+          echo "Attempt 1: RKPairip -a"
           set +e; RKPairip -i universal.apk -a; set -e
           for f in *_pairip.apk *_patched.apk *_merged.apk universal_pairip.apk; do
             [ -f "$f" ] || continue
             if ! has_pairip "$f"; then CHOSEN="$f"; break; fi
           done
-
           if [ -z "$CHOSEN" ]; then
-            echo "=== Attempt 2: RKPairip -a -d ==="
+            echo "Attempt 2: RKPairip -a -d"
             set +e; RKPairip -i universal.apk -a -d; set -e
             for f in *_pairip.apk *_patched.apk *_merged.apk universal_pairip.apk; do
               [ -f "$f" ] || continue
               if ! has_pairip "$f"; then CHOSEN="$f"; break; fi
             done
           fi
-
           if [ -z "$CHOSEN" ]; then
-            echo "=== Attempt 3: RKPairip -n ==="
+            echo "Attempt 3: RKPairip -n"
             set +e; RKPairip -i universal.apk -n; set -e
             for f in *_pairip.apk *_patched.apk *_merged.apk; do
               [ -f "$f" ] || continue
               if ! has_pairip "$f"; then CHOSEN="$f"; break; fi
             done
           fi
-
           if [ -z "$CHOSEN" ]; then
-            echo "=== Attempt 4: RKPairip -x ==="
+            echo "Attempt 4: RKPairip -x"
             cp work/source_file work/source_file.xapk
             set +e; RKPairip -i work/source_file.xapk -x; set -e
             for f in $(find . work -maxdepth 3 -name "*.apk" 2>/dev/null); do
@@ -162,9 +129,8 @@ jobs:
               if ! has_pairip "$f"; then CHOSEN="$f"; break; fi
             done
           fi
-
           if [ -z "$CHOSEN" ]; then
-            echo "=== Attempt 5: Manual patch ==="
+            echo "Attempt 5: Manual patch"
             rm -rf manual_patch && mkdir manual_patch
             cd manual_patch
             apktool d ../universal.apk -o decoded
@@ -186,23 +152,21 @@ jobs:
               cd ..
             fi
           fi
-
           if [ -z "$CHOSEN" ]; then
-            echo "::error::PairIP still present after all attempts."
+            echo "::error::PairIP still present"
             exit 1
           fi
           cp "$CHOSEN" patched_clean.apk
 
-      - name: 9. Strip armeabi-v7a and re-align
+      - name: 9. Strip armeabi-v7a and align
         run: |
           cp patched_clean.apk shrink.apk
           zip -d shrink.apk "lib/armeabi-v7a/*" >/dev/null 2>&1 || true
           zip -d shrink.apk "META-INF/*" >/dev/null 2>&1 || true
           zipalign -p -f -v 4 shrink.apk aligned.apk
           unzip -l aligned.apk | grep -q "lib/arm64-v8a/libil2cpp.so" || { echo "::error::libil2cpp.so missing"; exit 1; }
-          ls -lh aligned.apk
 
-      - name: 10. Sign final APK
+      - name: 10. Sign APK
         run: |
           if [ ! -f "$KEYSTORE_FILE" ]; then
             keytool -genkey -v -keystore "$KEYSTORE_FILE" -storepass "$KEYSTORE_PASS" -alias "$KEY_ALIAS" -keypass "$KEY_PASS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
@@ -212,24 +176,39 @@ jobs:
 
       - name: 11. Cache AVD
         uses: actions/cache@v4
-        id: avd-cache-main
+        id: avd-cache
         with:
           path: |
             ~/.android/avd/*
             ~/.android/adb*
           key: avd-api36-x86_64-googleapis-v1
 
-      - name: 12. Prepare emulator test script
-        run: |
-          cat > run_emulator_test.sh <<'EOF'
-          #!/usr/bin/env bash
-          set -e
-          echo "Waiting for emulator to boot..."
-          adb wait-for-device shell 'while [[ -z $(getprop sys.boot_completed) ]]; do sleep 2; done'
-          echo "Emulator booted."
-          adb install -r "$OUTPUT_APK"
-          LAUNCH_ACTIVITY=$(aapt dump badging "$OUTPUT_APK" | grep launchable-activity | head -n1 | awk '{print $2}' | cut -d= -f2 | tr -d "'\"")
-          echo "Launch activity: $LAUNCH_ACTIVITY"
+      - name: 12. Run Android 16 emulator and test
+        uses: ReactiveCircus/android-emulator-runner@v2
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: pixel_7
+          avd-name: noomi-api36
+          force-avd-creation: false
+          emulator-options: "-no-snapshot-load -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim"
+          disable-animations: true
+          script: bash scripts/test_emu.sh
+
+      - name: 13. Upload screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-16-test-screenshot
+          path: screenshot.png
+
+      - name: 14. Upload final APK
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: noomiclone-arm64-final
+          path: ${{ env.OUTPUT_APK }} activity: $LAUNCH_ACTIVITY"
           adb shell am start -n "$PACKAGE_NAME/$LAUNCH_ACTIVITY" || adb shell monkey -p "$PACKAGE_NAME" 1
           sleep 10
           adb exec-out screencap -p > screenshot.png
