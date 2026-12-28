@@ -51,13 +51,13 @@ jobs:
 
       - name: 4. Cache Trashbox XAPK
         uses: actions/cache@v4
-        id: xapk-cache
+        id: xapk-cache-main
         with:
           path: work/source_file
           key: trashbox-noomiclone-98-xapk-v1
 
       - name: 5. Download XAPK from Trashbox
-        if: steps.xapk-cache.outputs.cache-hit != 'true'
+        if: steps.xapk-cache-main.outputs.cache-hit != 'true'
         run: |
           mkdir -p work
           cd work
@@ -91,13 +91,13 @@ jobs:
 
       - name: 6. Cache merged universal APK
         uses: actions/cache@v4
-        id: universal-cache
+        id: universal-cache-main
         with:
           path: universal.apk
           key: noomiclone-98-universal-v1
 
       - name: 7. Merge XAPK to universal APK
-        if: steps.universal-cache.outputs.cache-hit != 'true'
+        if: steps.universal-cache-main.outputs.cache-hit != 'true'
         run: |
           cd work
           mkdir -p extracted apks
@@ -117,20 +117,18 @@ jobs:
         run: |
           set -e
 
-          # Функция проверки: есть ли PairIP в манифесте ИЛИ в нативных библиотеках/классах
           has_pairip() {
             local apk="$1"
             if "$AAPT" dump xmltree "$apk" AndroidManifest.xml 2>/dev/null | grep -q "com.pairip.application.Application"; then
-              return 0  # есть
+              return 0
             fi
             if unzip -l "$apk" 2>/dev/null | grep -q "libpairipcore.so"; then
-              return 0  # есть
+              return 0
             fi
-            # Проверка классов com/pairip в dex (через strings)
             if unzip -p "$apk" classes.dex 2>/dev/null | strings | grep -q "com/pairip/"; then
-              return 0  # есть
+              return 0
             fi
-            return 1  # нет
+            return 1
           }
 
           echo "=== Initial PairIP check on universal.apk ==="
@@ -150,7 +148,6 @@ jobs:
 
           CHOSEN=""
 
-          # --- Попытка 1: RKPairip -a ---
           echo "=== Attempt 1: RKPairip -a ==="
           set +e; RKPairip -i universal.apk -a; set -e
           for f in *_pairip.apk *_patched.apk *_merged.apk universal_pairip.apk; do
@@ -158,7 +155,6 @@ jobs:
             if ! has_pairip "$f"; then CHOSEN="$f"; echo "Success with -a: $f"; break; fi
           done
 
-          # --- Попытка 2: RKPairip -a -d ---
           if [ -z "$CHOSEN" ]; then
             echo "=== Attempt 2: RKPairip -a -d ==="
             set +e; RKPairip -i universal.apk -a -d; set -e
@@ -168,7 +164,6 @@ jobs:
             done
           fi
 
-          # --- Попытка 3: RKPairip -n ---
           if [ -z "$CHOSEN" ]; then
             echo "=== Attempt 3: RKPairip -n ==="
             set +e; RKPairip -i universal.apk -n; set -e
@@ -178,7 +173,6 @@ jobs:
             done
           fi
 
-          # --- Попытка 4: RKPairip -x (CoreX) по исходному XAPK ---
           if [ -z "$CHOSEN" ]; then
             echo "=== Attempt 4: RKPairip -x (CoreX) on source XAPK ==="
             cp work/source_file work/source_file.xapk
@@ -189,7 +183,6 @@ jobs:
             done
           fi
 
-          # --- Попытка 5: Ручной патч (bypass_libpairipcore) ---
           if [ -z "$CHOSEN" ]; then
             echo "=== Attempt 5: Manual patch (bypass_libpairipcore) ==="
             rm -rf manual_patch && mkdir manual_patch
@@ -249,7 +242,7 @@ jobs:
 
       - name: 11. Cache AVD
         uses: actions/cache@v4
-        id: avd-cache
+        id: avd-cache-main
         with:
           path: |
             ~/.android/avd/*
@@ -272,71 +265,6 @@ jobs:
           disable-animations: true
           script: |
             set -e
-            echo "Waiting for emulator to boot..."
-            adb wait-for-device shell 'while [[ -z $(getprop sys.boot_completed) ]]; do sleep 2; done'
-            echo "Emulator booted."
-
-            echo "Installing APK..."
-            adb install -r "$OUTPUT_APK"
-
-            echo "Launching app..."
-            LAUNCH_ACTIVITY=$(aapt dump badging "$OUTPUT_APK" | grep launchable-activity | head -n1 | sed 's/.*name=//; s/ .*//' | tr -d "\"'")
-            echo "Launch activity: $LAUNCH_ACTIVITY"
-            adb shell am start -n "$PACKAGE_NAME/$LAUNCH_ACTIVITY" || adb shell monkey -p "$PACKAGE_NAME" 1
-
-            echo "Waiting 10 seconds for app to render..."
-            sleep 10
-
-            echo "Taking screenshot..."
-            adb exec-out screencap -p > screenshot.png
-            ls -lh screenshot.png
-
-            echo "Checking logcat for PairIP / Play Store dialogs..."
-            adb logcat -d -t 300 | grep -iE "pairip|play|fatal exception" || true
-
-            echo "Test finished."
-
-      - name: 13. Upload screenshot artifact
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: android-16-test-screenshot
-          path: screenshot.png
-
-      - name: 14. Upload final APK artifact
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: noomiclone-arm64-final
-          path: ${{ env.OUTPUT_APK }}-----------------------------------------------------------------
-      # КЭШ AVD (эмулятора)
-      # ------------------------------------------------------------------
-      - name: 11. Cache AVD
-        uses: actions/cache@v4
-        id: avd-cache
-        with:
-          path: |
-            ~/.android/avd/*
-            ~/.android/adb*
-          key: avd-api36-x86_64-googleapis-v1
-
-      - name: 12. Run Android 16 (API 36) emulator and test APK
-        uses: ReactiveCircus/android-emulator-runner@v2
-        with:
-          api-level: 36
-          target: google_apis
-          arch: x86_64
-          profile: pixel_7
-          avd-name: noomi-api36
-          force-avd-creation: false
-          emulator-options: >-
-            -no-snapshot-load -no-snapshot-save -no-window
-            -gpu swiftshader_indirect -noaudio -no-boot-anim
-            -camera-back none -camera-front none
-          disable-animations: true
-          script: |
-            set -e
-
             echo "Waiting for emulator to boot..."
             adb wait-for-device shell 'while [[ -z $(getprop sys.boot_completed) ]]; do sleep 2; done'
             echo "Emulator booted."
