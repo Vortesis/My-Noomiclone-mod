@@ -1,4 +1,4 @@
-name: Build and Test NoomiClone APK on Android 16 (PairIP Fixed)
+name: Build and Test NoomiClone APK on Android 16
 
 on:
   workflow_dispatch:
@@ -36,14 +36,11 @@ jobs:
           echo "APKSIGNER=$APKSIGNER" >> $GITHUB_ENV
           echo "AAPT=$AAPT" >> $GITHUB_ENV
           echo "AAPT2=$AAPT2" >> $GITHUB_ENV
-
           sudo ln -sf "$AAPT" /usr/local/bin/aapt
           sudo ln -sf "$AAPT2" /usr/local/bin/aapt2
-
           curl -fL -o APKEditor.jar https://github.com/REAndroid/APKEditor/releases/download/V1.4.9/APKEditor-1.4.9.jar
           pip install --force-reinstall https://github.com/TechnoIndian/RKPairip/archive/refs/heads/main.zip
           RKPairip -C || true
-
           printf '#!/bin/sh\nif [ "$1" = "list-installed" ]; then echo aapt2; fi\nexit 0\n' | sudo tee /usr/local/bin/pkg > /dev/null
           sudo chmod +x /usr/local/bin/pkg
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/termux-wake-lock > /dev/null
@@ -113,46 +110,29 @@ jobs:
           aapt dump badging universal.apk | grep -E 'package:|native-code:' || true
           unzip -l universal.apk | grep -q 'lib/arm64-v8a/' || { echo "::error::No arm64-v8a in universal.apk"; exit 1; }
 
-      - name: 8. Bypass PairIP (always ensure patched_clean.apk exists)
+      - name: 8. Bypass PairIP
         run: |
           set -e
-
           has_pairip() {
             local apk="$1"
-            if "$AAPT" dump xmltree "$apk" AndroidManifest.xml 2>/dev/null | grep -q "com.pairip.application.Application"; then
-              return 0
-            fi
-            if unzip -l "$apk" 2>/dev/null | grep -q "libpairipcore.so"; then
-              return 0
-            fi
-            if unzip -p "$apk" classes.dex 2>/dev/null | strings | grep -q "com/pairip/"; then
-              return 0
-            fi
+            if "$AAPT" dump xmltree "$apk" AndroidManifest.xml 2>/dev/null | grep -q "com.pairip.application.Application"; then return 0; fi
+            if unzip -l "$apk" 2>/dev/null | grep -q "libpairipcore.so"; then return 0; fi
+            if unzip -p "$apk" classes.dex 2>/dev/null | strings | grep -q "com/pairip/"; then return 0; fi
             return 1
           }
 
-          echo "=== Initial PairIP check on universal.apk ==="
-          if has_pairip universal.apk; then
-            echo "PairIP detected in universal.apk."
-            NEED_PATCH=true
-          else
-            echo "No PairIP detected in universal.apk."
-            NEED_PATCH=false
-          fi
-
-          if [ "$NEED_PATCH" = "false" ]; then
-            echo "Using universal.apk as-is."
+          if ! has_pairip universal.apk; then
+            echo "No PairIP detected. Using universal.apk."
             cp universal.apk patched_clean.apk
             exit 0
           fi
 
           CHOSEN=""
-
           echo "=== Attempt 1: RKPairip -a ==="
           set +e; RKPairip -i universal.apk -a; set -e
           for f in *_pairip.apk *_patched.apk *_merged.apk universal_pairip.apk; do
             [ -f "$f" ] || continue
-            if ! has_pairip "$f"; then CHOSEN="$f"; echo "Success with -a: $f"; break; fi
+            if ! has_pairip "$f"; then CHOSEN="$f"; break; fi
           done
 
           if [ -z "$CHOSEN" ]; then
@@ -160,7 +140,7 @@ jobs:
             set +e; RKPairip -i universal.apk -a -d; set -e
             for f in *_pairip.apk *_patched.apk *_merged.apk universal_pairip.apk; do
               [ -f "$f" ] || continue
-              if ! has_pairip "$f"; then CHOSEN="$f"; echo "Success with -a -d: $f"; break; fi
+              if ! has_pairip "$f"; then CHOSEN="$f"; break; fi
             done
           fi
 
@@ -169,22 +149,22 @@ jobs:
             set +e; RKPairip -i universal.apk -n; set -e
             for f in *_pairip.apk *_patched.apk *_merged.apk; do
               [ -f "$f" ] || continue
-              if ! has_pairip "$f"; then CHOSEN="$f"; echo "Success with -n: $f"; break; fi
+              if ! has_pairip "$f"; then CHOSEN="$f"; break; fi
             done
           fi
 
           if [ -z "$CHOSEN" ]; then
-            echo "=== Attempt 4: RKPairip -x (CoreX) on source XAPK ==="
+            echo "=== Attempt 4: RKPairip -x ==="
             cp work/source_file work/source_file.xapk
             set +e; RKPairip -i work/source_file.xapk -x; set -e
             for f in $(find . work -maxdepth 3 -name "*.apk" 2>/dev/null); do
               case "$f" in ./universal.apk|./work/source_file*) continue ;; esac
-              if ! has_pairip "$f"; then CHOSEN="$f"; echo "Success with -x: $f"; break; fi
+              if ! has_pairip "$f"; then CHOSEN="$f"; break; fi
             done
           fi
 
           if [ -z "$CHOSEN" ]; then
-            echo "=== Attempt 5: Manual patch (bypass_libpairipcore) ==="
+            echo "=== Attempt 5: Manual patch ==="
             rm -rf manual_patch && mkdir manual_patch
             cd manual_patch
             apktool d ../universal.apk -o decoded
@@ -193,16 +173,12 @@ jobs:
               REAL_CLASS_PATH=$(grep -m1 '^\.super ' "$PAIRIP_SMALI" | sed 's/^\.super //; s/[[:space:]]*$//')
               if [ -n "$REAL_CLASS_PATH" ]; then
                 REAL_CLASS_NAME=$(echo "$REAL_CLASS_PATH" | sed 's/^L//; s/;$//; s/\//./g')
-                echo "Real Application class: $REAL_CLASS_NAME"
                 sed -i "s/com\.pairip\.application\.Application/$REAL_CLASS_NAME/g" decoded/AndroidManifest.xml
                 apktool b decoded -o ../universal_manual.apk
                 curl -fL -o crc32_patcher.py https://raw.githubusercontent.com/SafaSafari/bypass_libpairipcore/main/crc32_patcher.py
                 python3 crc32_patcher.py ../universal_manual.apk ../universal.apk
                 cd ..
-                if ! has_pairip universal_manual.apk; then
-                  CHOSEN="universal_manual.apk"
-                  echo "Success with manual patch."
-                fi
+                if ! has_pairip universal_manual.apk; then CHOSEN="universal_manual.apk"; fi
               else
                 cd ..
               fi
@@ -215,22 +191,16 @@ jobs:
             echo "::error::PairIP still present after all attempts."
             exit 1
           fi
-
-          echo "Chosen patched APK: $CHOSEN"
           cp "$CHOSEN" patched_clean.apk
 
       - name: 9. Strip armeabi-v7a and re-align
         run: |
-          if [ ! -f patched_clean.apk ]; then
-            echo "::error::patched_clean.apk not found!"
-            exit 1
-          fi
           cp patched_clean.apk shrink.apk
           zip -d shrink.apk "lib/armeabi-v7a/*" >/dev/null 2>&1 || true
           zip -d shrink.apk "META-INF/*" >/dev/null 2>&1 || true
           zipalign -p -f -v 4 shrink.apk aligned.apk
-          ls -lh aligned.apk
           unzip -l aligned.apk | grep -q "lib/arm64-v8a/libil2cpp.so" || { echo "::error::libil2cpp.so missing"; exit 1; }
+          ls -lh aligned.apk
 
       - name: 10. Sign final APK
         run: |
@@ -238,6 +208,63 @@ jobs:
             keytool -genkey -v -keystore "$KEYSTORE_FILE" -storepass "$KEYSTORE_PASS" -alias "$KEY_ALIAS" -keypass "$KEY_PASS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
           "$APKSIGNER" sign --ks "$KEYSTORE_FILE" --ks-key-alias "$KEY_ALIAS" --ks-pass "pass:$KEYSTORE_PASS" --key-pass "pass:$KEY_PASS" --out "$OUTPUT_APK" aligned.apk
+          ls -lh "$OUTPUT_APK"
+
+      - name: 11. Cache AVD
+        uses: actions/cache@v4
+        id: avd-cache-main
+        with:
+          path: |
+            ~/.android/avd/*
+            ~/.android/adb*
+          key: avd-api36-x86_64-googleapis-v1
+
+      - name: 12. Prepare emulator test script
+        run: |
+          cat > run_emulator_test.sh <<'EOF'
+          #!/usr/bin/env bash
+          set -e
+          echo "Waiting for emulator to boot..."
+          adb wait-for-device shell 'while [[ -z $(getprop sys.boot_completed) ]]; do sleep 2; done'
+          echo "Emulator booted."
+          adb install -r "$OUTPUT_APK"
+          LAUNCH_ACTIVITY=$(aapt dump badging "$OUTPUT_APK" | grep launchable-activity | head -n1 | awk '{print $2}' | cut -d= -f2 | tr -d "'\"")
+          echo "Launch activity: $LAUNCH_ACTIVITY"
+          adb shell am start -n "$PACKAGE_NAME/$LAUNCH_ACTIVITY" || adb shell monkey -p "$PACKAGE_NAME" 1
+          sleep 10
+          adb exec-out screencap -p > screenshot.png
+          ls -lh screenshot.png
+          adb logcat -d -t 300 | grep -iE "pairip|play|fatal exception" || true
+          echo "Test finished."
+          EOF
+          chmod +x run_emulator_test.sh
+
+      - name: 13. Run Android 16 emulator and test APK
+        uses: ReactiveCircus/android-emulator-runner@v2
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: pixel_7
+          avd-name: noomi-api36
+          force-avd-creation: false
+          emulator-options: "-no-snapshot-load -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none"
+          disable-animations: true
+          script: bash run_emulator_test.sh
+
+      - name: 14. Upload screenshot artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-16-test-screenshot
+          path: screenshot.png
+
+      - name: 15. Upload final APK artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: noomiclone-arm64-final
+          path: ${{ env.OUTPUT_APK }}s-key-alias "$KEY_ALIAS" --ks-pass "pass:$KEYSTORE_PASS" --key-pass "pass:$KEY_PASS" --out "$OUTPUT_APK" aligned.apk
           ls -lh "$OUTPUT_APK"
 
       - name: 11. Cache AVD
