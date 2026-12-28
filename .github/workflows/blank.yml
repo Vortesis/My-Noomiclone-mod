@@ -34,11 +34,12 @@ jobs:
       - name: Build APK
         run: bash scripts/build.sh
 
-      - name: Check KVM and emulator
+      - name: Enable KVM
         run: |
-          ls -l /dev/kvm || echo "NO KVM"
-          "$ANDROID_HOME/emulator/emulator" -accel-check || true
-          df -h
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm || true
 
       - name: Test on Android 15 (API 35)
         uses: ReactiveCircus/android-emulator-runner@v2
@@ -49,7 +50,11 @@ jobs:
           profile: pixel_6
           avd-name: noomi-api35
           force-avd-creation: true
-          emulator-options: "-no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -memory 2048"
+          emulator-boot-timeout: 1800
+          disk-size: 2048M
+          cores: 2
+          memory: 2048
+          emulator-options: "-no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -memory 2048 -partition-size 2048"
           disable-animations: true
           script: bash scripts/test_emu.sh
 
