@@ -37,19 +37,18 @@ jobs:
           echo "AAPT=$AAPT" >> $GITHUB_ENV
           echo "AAPT2=$AAPT2" >> $GITHUB_ENV
 
+          sudo ln -sf "$AAPT" /usr/local/bin/aapt
+          sudo ln -sf "$AAPT2" /usr/local/bin/aapt2
+
           curl -fL -o APKEditor.jar https://github.com/REAndroid/APKEditor/releases/download/V1.4.9/APKEditor-1.4.9.jar
           pip install --force-reinstall https://github.com/TechnoIndian/RKPairip/archive/refs/heads/main.zip
           RKPairip -C || true
 
-          sudo ln -sf "$AAPT2" /usr/local/bin/aapt2
           printf '#!/bin/sh\nif [ "$1" = "list-installed" ]; then echo aapt2; fi\nexit 0\n' | sudo tee /usr/local/bin/pkg > /dev/null
           sudo chmod +x /usr/local/bin/pkg
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/termux-wake-lock > /dev/null
           sudo chmod +x /usr/local/bin/termux-wake-lock
 
-      # ------------------------------------------------------------------
-      # 1. СБОРКА APK (упрощённая версия вашего рабочего пайплайна)
-      # ------------------------------------------------------------------
       - name: 4. Cache Trashbox XAPK
         uses: actions/cache@v4
         id: xapk-cache
@@ -111,7 +110,7 @@ jobs:
           fi
           cd ..
           ls -lh universal.apk
-          "$AAPT" dump badging universal.apk | grep -E 'package:|native-code:' || true
+          aapt dump badging universal.apk | grep -E 'package:|native-code:' || true
           unzip -l universal.apk | grep -q 'lib/arm64-v8a/' || { echo "::error::No arm64-v8a in universal.apk"; exit 1; }
 
       - name: 8. Bypass PairIP (try -a, -n, then CoreX -x)
@@ -119,7 +118,7 @@ jobs:
           set -e
           manifest_clean() {
             local apk="$1"
-            if "$AAPT" dump xmltree "$apk" AndroidManifest.xml 2>/dev/null | grep -qi "pairip"; then
+            if aapt dump xmltree "$apk" AndroidManifest.xml 2>/dev/null | grep -qi "pairip"; then
               return 1
             fi
             return 0
@@ -179,15 +178,25 @@ jobs:
           ls -lh "$OUTPUT_APK"
 
       # ------------------------------------------------------------------
-      # 2. ТЕСТИРОВАНИЕ НА ЭМУЛЯТОРЕ ANDROID 16 (API 36)
+      # КЭШ AVD (эмулятора)
       # ------------------------------------------------------------------
-      - name: 11. Run Android 16 (API 36) emulator and test APK
+      - name: 11. Cache AVD
+        uses: actions/cache@v4
+        id: avd-cache
+        with:
+          path: |
+            ~/.android/avd/*
+            ~/.android/adb*
+          key: avd-api36-x86_64-googleapis-v1
+
+      - name: 12. Run Android 16 (API 36) emulator and test APK
         uses: ReactiveCircus/android-emulator-runner@v2
         with:
           api-level: 36
           target: google_apis
           arch: x86_64
           profile: pixel_7
+          avd-name: noomi-api36
           force-avd-creation: false
           emulator-options: >-
             -no-snapshot-load -no-snapshot-save -no-window
@@ -205,10 +214,9 @@ jobs:
             adb install -r "$OUTPUT_APK"
 
             echo "Launching app..."
-            adb shell am start -n "$PACKAGE_NAME/$(aapt dump badging "$OUTPUT_APK" | grep launchable-activity | head -n1 | sed 's/.*name=//; s/ .*//' | tr -d \"\')" || {
-              echo "Fallback launch via monkey..."
-              adb shell monkey -p "$PACKAGE_NAME" 1
-            }
+            LAUNCH_ACTIVITY=$(aapt dump badging "$OUTPUT_APK" | grep launchable-activity | head -n1 | sed 's/.*name=//; s/ .*//' | tr -d "\"'")
+            echo "Launch activity: $LAUNCH_ACTIVITY"
+            adb shell am start -n "$PACKAGE_NAME/$LAUNCH_ACTIVITY" || adb shell monkey -p "$PACKAGE_NAME" 1
 
             echo "Waiting 10 seconds for app to render..."
             sleep 10
@@ -218,20 +226,18 @@ jobs:
             ls -lh screenshot.png
 
             echo "Checking logcat for PairIP / Play Store dialogs..."
-            adb logcat -d -t 200 | grep -iE "pairip|play" || true
+            adb logcat -d -t 300 | grep -iE "pairip|play|fatal exception" || true
 
             echo "Test finished."
-        # Сохраняем скриншот как артефакт
-        # (этот шаг не может сам загрузить артефакт, поэтому используем следующий)
 
-      - name: 12. Upload screenshot artifact
+      - name: 13. Upload screenshot artifact
         uses: actions/upload-artifact@v4
         if: always()
         with:
           name: android-16-test-screenshot
           path: screenshot.png
 
-      - name: 13. Upload final APK artifact
+      - name: 14. Upload final APK artifact
         uses: actions/upload-artifact@v4
         if: always()
         with:
